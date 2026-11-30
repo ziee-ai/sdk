@@ -25,11 +25,13 @@
 use std::any::Any;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnection, PgPoolOptions};
+use sqlx::{Connection, Row};
 use uuid::Uuid;
 
 // Re-export the per-worktree DB keying so a consumer keeps one import; shared
@@ -53,11 +55,9 @@ pub use data_dir::{
     sweep_stale_test_data_dirs, DataDirSweepReport, PerTestDataDir, TEST_DATA_DIR_PREFIX,
 };
 
-/// The port-claim seam: [`port_reservation::claim_port`] must be exclusive
-/// across threads AND processes from the moment it returns until the caller's
-/// child has bound the port (see the module docs for the exclusivity contract).
-/// The eventual fix replaces ONLY the claim body — the call site in
-/// [`TestHarness::start`] and this module stay.
+/// The port-claim seam: [`port_reservation::claim_port`] is exclusive across
+/// threads AND processes from the moment it returns until the caller's child
+/// has bound the port (see the module docs for the contract).
 pub mod port_reservation;
 
 /// Seam for [`fixtures::sync_probe::SyncProbe::open`]: the consuming app's thin
@@ -474,12 +474,48 @@ async fn ensure_test_template<A: HarnessApp>(
             // row. Runs here rather than in `start` so it is once per PROCESS.
             data_dir::sweep_stale_test_data_dirs_once();
 
+            // Cross-process mutual exclusion for the template build: one
+            // session-scoped advisory lock on (0x74656d70, hashtext(<name>)) in
+            // the shared test database, held for the WHOLE DROP → CREATE →
+            // migrate → quiesce sequence on a dedicated connection. Two test
+            // binaries of one worktree share the template name and would
+            // otherwise DROP each other's migration mid-build; the lock makes
+            // the one-time build sequential instead. The try-form + a bounded
+            // client-side retry loop means a dead holder cannot wedge the
+            // build (session end auto-releases its lock), and a budget
+            // exhaustion panics with diagnostics.
+            let template_db = test_template_db(app, variant, manifest_dir);
+            let mut lock_conn = PgConnection::connect(admin_url)
+                .await
+                .expect("connect postgres to lock the test-template build");
+            let lock_deadline = std::time::Instant::now() + Duration::from_secs(600);
+            loop {
+                let row = sqlx::query(
+                    "SELECT pg_try_advisory_lock($1::int4, hashtext($2::text)::int4)",
+                )
+                .bind(crate::port_reservation::TEMPLATE_SPACE_CLASSID)
+                .bind(&template_db)
+                .fetch_one(&mut lock_conn)
+                .await
+                .expect("try-lock the test-template build");
+                if row.get::<bool, _>(0) {
+                    break;
+                }
+                if std::time::Instant::now() >= lock_deadline {
+                    panic!(
+                        "could not acquire the test-template build lock for {template_db} within \
+                         600s — another test process is building it, or its holder died without \
+                         closing the session"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
             let admin = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(admin_url)
                 .await
                 .expect("connect postgres to build test template");
-            let template_db = test_template_db(app, variant, manifest_dir);
             let term = format!(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{template_db}' AND pid <> pg_backend_pid()"
             );
@@ -530,6 +566,16 @@ async fn ensure_test_template<A: HarnessApp>(
                 .expect("connect postgres to quiesce template");
             let _ = sqlx::query(&term).execute(&admin2).await;
             admin2.close().await;
+
+            // Release the build lock (best-effort; session end is the backstop).
+            let _ = sqlx::query(
+                "SELECT pg_advisory_unlock($1::int4, hashtext($2::text)::int4)",
+            )
+            .bind(crate::port_reservation::TEMPLATE_SPACE_CLASSID)
+            .bind(&template_db)
+            .execute(&mut lock_conn)
+            .await;
+            let _ = lock_conn.close().await;
         })
         .await;
 }
@@ -749,6 +795,121 @@ pub fn __set_port_preference_for_test(preference: Option<Vec<u16>>) {
     *PORT_PREFERENCE.lock().unwrap() = preference;
 }
 
+/// RAII release of a claimed port: the reservation lives from the claim until
+/// either an explicit release (after the child's bind) or this guard's `Drop`
+/// — a panic between claim and readiness must not park the lock until process
+/// exit.
+struct PortClaimGuard {
+    port: u16,
+    released: bool,
+}
+
+impl PortClaimGuard {
+    fn new(port: u16) -> Self {
+        Self {
+            port,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            crate::port_reservation::release_port(self.port);
+        }
+    }
+}
+
+impl Drop for PortClaimGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Outcome of the readiness poll: a 200 from a child that is still alive, the
+/// child exited, or the ceiling passed with the child alive but not answering.
+enum SpawnReadiness {
+    Ready,
+    Dead(std::process::ExitStatus),
+    TimedOut,
+}
+
+/// Poll `health_url` for 150×200ms (the 30s ceiling). A child that EXITS before
+/// answering is detected on every iteration, and again when a 200 arrives — so
+/// a foreign process answering for a dead child cannot produce a false ready.
+async fn poll_readiness(
+    child: &mut Child,
+    client: &reqwest::Client,
+    health_url: &str,
+) -> SpawnReadiness {
+    let mut ready = false;
+    for _ in 0..150 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return SpawnReadiness::Dead(status);
+        }
+        if let Ok(response) = client.get(health_url).send().await {
+            if response.status().is_success() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return SpawnReadiness::Dead(status);
+                }
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if ready {
+        SpawnReadiness::Ready
+    } else if let Ok(Some(status)) = child.try_wait() {
+        SpawnReadiness::Dead(status)
+    } else {
+        SpawnReadiness::TimedOut
+    }
+}
+
+/// Drain a child's stderr so the child can never block on a full pipe; keep a
+/// bounded TAIL for the re-claim diagnostics while duplicating every byte to
+/// this process's stderr, so child diagnostics keep appearing in test output.
+/// The returned receiver fires when the pipe reaches EOF (the child is dead and
+/// everything it wrote is in the tail) — the deterministic point to read the
+/// tail.
+fn spawn_stderr_reader(
+    stderr: std::process::ChildStderr,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    const KEEP: usize = 8192;
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let write_back = tail.clone();
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("harness-child-stderr".to_string())
+        .spawn(move || {
+            let mut reader = stderr;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        {
+                            let mut t = write_back.lock().unwrap();
+                            t.extend_from_slice(&buf[..n]);
+                            if t.len() > KEEP {
+                                let excess = t.len() - KEEP;
+                                t.drain(..excess);
+                            }
+                        }
+                        let _ = std::io::stderr().write_all(&buf[..n]);
+                    }
+                }
+            }
+            let _ = tx_done.send(());
+        })
+        .expect("spawn child-stderr reader");
+    (tail, rx_done)
+}
+
 /// The harness: an installed [`HarnessApp`] impl + the consumer's `manifest_dir`
 /// + the compile-context [`Variant`]. Construct once per test binary (a
 /// `OnceLock` in the consumer's shim) and call [`TestHarness::start`] per test.
@@ -782,17 +943,17 @@ impl<A: HarnessApp> TestHarness<A> {
         let test_id = Uuid::new_v4().to_string();
         let database_name = format!("test_db_{}", test_id.replace('-', "_"));
 
-        // The port pick goes through the claim seam. The measurement tests pin
-        // it via `__set_port_preference_for_test`; otherwise the list is empty
-        // and the claim falls back to the picker.
-        // NOTE: today `claim_port` is a CHECK, not a RESERVATION — two
-        // concurrent spawns (in-binary or cross-process) can alias one port,
-        // and the loser's readiness poll is answered by the winner's server.
-        // The fix replaces only the `claim_port` body; this call site stays.
-        let server_port = {
-            let pref = PORT_PREFERENCE.lock().unwrap().clone();
-            crate::port_reservation::claim_port(pref.as_deref().unwrap_or(&[]))
-        };
+        // The spawn port is RESERVED, not merely picked: [`port_reservation::claim_port`]
+        // takes a session-scoped `pg_try_advisory_lock(0x74657374, <port>)` in the
+        // shared test database (the two-int4 form — a namespace no other cluster
+        // advisory-lock user touches), probes the OS bind under that lock, and
+        // HOLDS the reservation until the child's own bind owns the port. The
+        // readiness poll also verifies the child is still alive on every
+        // iteration, so a child that died at bind time is detected immediately
+        // instead of being answered by some foreign 200; a dead child triggers a
+        // bounded re-claim (≤5 attempts, the failed ports dropped from the
+        // preference), then the harness panics with diagnostics.
+        let preference: Vec<u16> = PORT_PREFERENCE.lock().unwrap().clone().unwrap_or_default();
 
         // Parse DATABASE_URL into connection parts.
         let db_url = admin_database_url();
@@ -809,24 +970,10 @@ impl<A: HarnessApp> TestHarness<A> {
         let data_tempdir = make_isolated_data_dir(&self.manifest_dir);
         let data_dir_path = data_tempdir.path().to_path_buf();
 
-        // Let the app render the config + decide the launch plan.
-        let plan = self.app.plan_spawn(
-            &opts,
-            &SpawnFacts {
-                db: &db,
-                database_name: &database_name,
-                server_port,
-                data_dir: &data_dir_path,
-                test_id: &test_id,
-            },
-        );
-
-        // Write the temp config (cross-platform temp dir).
-        let temp_config_path = std::env::temp_dir().join(format!("testharness-{test_id}.yaml"));
-        fs::write(&temp_config_path, &plan.config_yaml).expect("Failed to write temporary config");
-
         // Ensure the fully-migrated template exists (built once per process),
-        // then clone the per-test DB from it — no migrations run per test.
+        // then clone the per-test DB from it — no migrations run per test. The
+        // clone runs ONCE: a spawn retry below re-spawns against the SAME
+        // database.
         ensure_test_template(&db_url, &self.app, self.variant, &self.manifest_dir).await;
 
         let pool = PgPoolOptions::new()
@@ -860,12 +1007,14 @@ impl<A: HarnessApp> TestHarness<A> {
         //   - server crate: manifest=src-app/server, parent=src-app ✓
         //   - desktop crate: manifest=src-app/desktop/tauri,
         //     parent=src-app/desktop (no target), grandparent=src-app ✓
-        let exe_name = if cfg!(windows) {
-            format!("{}.exe", plan.binary_name)
-        } else {
-            plan.binary_name.clone()
-        };
-        let binary_path = {
+        // The walk depends on the app's `plan_spawn` output, so it runs per
+        // attempt, inside the retry loop below.
+        let binary_path_for = |binary_name: &str| {
+            let exe_name = if cfg!(windows) {
+                format!("{}.exe", binary_name)
+            } else {
+                binary_name.to_string()
+            };
             let candidates = [
                 self.manifest_dir
                     .parent()
@@ -883,48 +1032,101 @@ impl<A: HarnessApp> TestHarness<A> {
                 .unwrap_or_else(|| self.manifest_dir.join("target/debug").join(&exe_name))
         };
 
-        // Start the server process with the temp config + app argv/env.
-        let mut cmd = Command::new(&binary_path);
-        cmd.arg("--config-file").arg(&temp_config_path);
-        for arg in &plan.extra_argv {
-            cmd.arg(arg);
-        }
-        for (k, v) in &plan.extra_env {
-            cmd.env(k, v);
-        }
-        let child = cmd.spawn().expect("Failed to start test server");
+        // Claim → plan → config → spawn → readiness, retried on a dead child.
+        let temp_config_path = std::env::temp_dir().join(format!("testharness-{test_id}.yaml"));
+        let mut failed_ports: Vec<u16> = Vec::new();
+        let client = reqwest::Client::new();
+        let mut attempt = 0usize;
 
-        let base_url = format!("http://127.0.0.1:{}", server_port);
+        let (server_port, child, plan) = loop {
+            attempt += 1;
+            let pref: Vec<u16> = preference
+                .iter()
+                .copied()
+                .filter(|p| !failed_ports.contains(p))
+                .collect();
+            let server_port = crate::port_reservation::claim_port(&pref);
+            let mut claim_guard = PortClaimGuard::new(server_port);
+
+            // Let the app render the config + decide the launch plan.
+            let plan = self.app.plan_spawn(
+                &opts,
+                &SpawnFacts {
+                    db: &db,
+                    database_name: &database_name,
+                    server_port,
+                    data_dir: &data_dir_path,
+                    test_id: &test_id,
+                },
+            );
+
+            // Write the temp config (cross-platform temp dir). Each attempt
+            // overwrites the previous render; the path is derived from the
+            // test id so it is stable across retries.
+            fs::write(&temp_config_path, &plan.config_yaml).expect("Failed to write temporary config");
+
+            // Start the server process with the temp config + app argv/env.
+            // stderr is piped through a reader that duplicates it to this
+            // process's stderr and keeps a bounded tail for the diagnostics.
+            let binary_path = binary_path_for(&plan.binary_name);
+            let mut cmd = Command::new(&binary_path);
+            cmd.arg("--config-file").arg(&temp_config_path);
+            for arg in &plan.extra_argv {
+                cmd.arg(arg);
+            }
+            for (k, v) in &plan.extra_env {
+                cmd.env(k, v);
+            }
+            cmd.stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("Failed to start test server");
+            let (stderr_tail, stderr_done) =
+                spawn_stderr_reader(child.stderr.take().expect("piped stderr"));
+
+            let base_url = format!("http://127.0.0.1:{}", server_port);
+            let health_url = format!("{}{}", base_url, self.app.health_path());
+
+            match poll_readiness(&mut child, &client, &health_url).await {
+                SpawnReadiness::Ready => {
+                    // The child's kernel bind now holds the port — the
+                    // reservation's job is done; release it.
+                    claim_guard.release();
+                    break (server_port, child, plan);
+                }
+                SpawnReadiness::TimedOut => {
+                    panic!("TestServer at {} did not become healthy within 30s", base_url);
+                }
+                SpawnReadiness::Dead(status) => {
+                    failed_ports.push(server_port);
+                    // Reap the zombie and wait for the drainer to reach EOF:
+                    // everything the child wrote is now in the tail, so the
+                    // diagnostics below see the complete stderr (e.g. the
+                    // `BIND-FAILED` line) rather than a racy prefix.
+                    let _ = child.wait();
+                    let _ = stderr_done.recv();
+                    let stderr_tail_text = {
+                        let tail = stderr_tail.lock().unwrap();
+                        String::from_utf8_lossy(&tail).into_owned()
+                    };
+                    if attempt >= 5 {
+                        panic!(
+                            "Test server child exited before becoming healthy after {attempt} \
+                             attempt(s): preference {preference:?}, ports tried {failed_ports:?}, \
+                             last exit status {status:?}, stderr tail: {}",
+                            stderr_tail_text.trim_end()
+                        );
+                    }
+                }
+            }
+        };
+
         let test_database_url = format!(
             "postgresql://{}:{}@{}:{}/{}",
             db.username, db.password, db.host, db.port, database_name
         );
 
-        // Wait for the server to be ready (150 × 200ms = 30s ceiling; boot runs
-        // the security middleware + module registration + external Postgres
-        // connect, which can exceed a few seconds on a busy box).
-        let client = reqwest::Client::new();
-        let health_url = format!("{}{}", base_url, self.app.health_path());
-        let mut ready = false;
-        for _ in 0..150 {
-            if let Ok(response) = client.get(&health_url).send().await {
-                if response.status().is_success() {
-                    ready = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        if !ready {
-            panic!(
-                "TestServer at {} did not become healthy within 30s",
-                base_url
-            );
-        }
-
         SpawnedServer {
             process: child,
-            base_url,
+            base_url: format!("http://127.0.0.1:{}", server_port),
             database_name,
             database_url: test_database_url,
             temp_config_path,
