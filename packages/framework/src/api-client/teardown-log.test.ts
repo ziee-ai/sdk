@@ -86,6 +86,11 @@ test('TEST-910-1: a fetch failing AFTER pagehide is logged with console.log, not
       'the caller still receives the original TypeError',
     )
 
+    assert.equal(
+      recorder.errorCalls.length,
+      0,
+      'a torn-down page failure must not reach console.error',
+    )
     assert.ok(
       recorder.logCalls.some(m =>
         m.includes(
@@ -93,11 +98,6 @@ test('TEST-910-1: a fetch failing AFTER pagehide is logged with console.log, not
         ),
       ),
       'after pagehide the failure is logged via console.log, matching the abort branch shape',
-    )
-    assert.equal(
-      recorder.errorCalls.length,
-      0,
-      'a torn-down page failure must not reach console.error',
     )
   } finally {
     hooks.__setPageTornDownForTests?.(false)
@@ -113,54 +113,89 @@ test('TEST-910-2: before pagehide and after pagehide→pageshow (restore) the sa
     throw new TypeError('Failed to fetch')
   })
   try {
+    // Each leg records its own baseline and asserts its OWN delta on the
+    // cumulative recorder: a previous leg's entries can never satisfy a later
+    // leg's assertion, so the restore leg binds itself (a broken pageshow-clear
+    // leaves the flag true, leg 2 logs nowhere, and its own console.error
+    // delta stays 0 → this test reddens on the restore leg, not on leg 0).
     // 0. BEFORE pagehide: the genuine-error path is unchanged (no suppression).
     hooks.__setPageTornDownForTests?.(false)
+    const leg0Logs = recorder.logCalls.length
+    const leg0Errors = recorder.errorCalls.length
     await assert.rejects(
       callAsync('POST /api/processors/packages', {}),
       (err: unknown) => err instanceof TypeError,
       'the caller still receives the original TypeError',
     )
     assert.equal(
-      recorder.logCalls.length,
+      recorder.logCalls.length - leg0Logs,
       0,
       'no teardown log before pagehide',
     )
     assert.ok(
-      recorder.errorCalls.some(m =>
-        m.includes('Error calling endpoint POST /api/processors/packages'),
-      ),
+      recorder.errorCalls.length - leg0Errors >= 1,
       'a failure before pagehide still reaches console.error',
+    )
+    assert.ok(
+      recorder.errorCalls
+        .slice(leg0Errors)
+        .some(m => m.includes('Error calling endpoint POST /api/processors/packages')),
+      'the pre-pagehide error entry names the failing endpoint',
     )
 
     // 1. pagehide: the SAME failure must now log via console.log. (This leg is
     //    what makes the test RED at base — without the flag the failure still
     //    routes to console.error and the assertion below fails.)
     hooks.__setPageTornDownForTests?.(true)
+    const leg1Logs = recorder.logCalls.length
+    const leg1Errors = recorder.errorCalls.length
     await assert.rejects(
       callAsync('POST /api/processors/packages', {}),
       (err: unknown) => err instanceof TypeError,
       'the caller still receives the original TypeError',
     )
+    assert.equal(
+      recorder.logCalls.length - leg1Logs,
+      1,
+      'after pagehide exactly one console.log entry is recorded',
+    )
     assert.ok(
-      recorder.logCalls.some(m =>
-        m.includes('was interrupted by page teardown'),
-      ),
+      recorder.logCalls
+        .slice(leg1Logs)
+        .some(m => m.includes('was interrupted by page teardown')),
       'after pagehide the teardown log appears',
+    )
+    assert.equal(
+      recorder.errorCalls.length - leg1Errors,
+      0,
+      'after pagehide no console.error is recorded',
     )
 
     // 2. pageshow (bfcache restore): the flag clears and genuine error logging
     //    resumes — the restored page must NOT keep logging at console.log.
     hooks.__setPageTornDownForTests?.(false)
+    const leg2Logs = recorder.logCalls.length
+    const leg2Errors = recorder.errorCalls.length
     await assert.rejects(
       callAsync('POST /api/processors/packages', {}),
       (err: unknown) => err instanceof TypeError,
       'the caller still receives the original TypeError',
     )
-    assert.ok(
-      recorder.errorCalls.some(m =>
-        m.includes('Error calling endpoint POST /api/processors/packages'),
-      ),
+    assert.equal(
+      recorder.logCalls.length - leg2Logs,
+      0,
+      'after pagehide→pageshow the teardown log must not appear again',
+    )
+    assert.equal(
+      recorder.errorCalls.length - leg2Errors,
+      1,
       'after pagehide→pageshow the failure is logged as a genuine error again',
+    )
+    assert.ok(
+      recorder.errorCalls
+        .slice(leg2Errors)
+        .some(m => m.includes('Error calling endpoint POST /api/processors/packages')),
+      'the post-restore error entry names the failing endpoint',
     )
   } finally {
     hooks.__setPageTornDownForTests?.(false)

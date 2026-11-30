@@ -188,8 +188,8 @@ export const __setPageTornDownForTests = (value: boolean): void => {
   pageTornDown = value
 }
 
-/** Test seam: read the flag directly, so the event-driven binding path
- *  (`TEST-910-4`) can assert the flips instead of inferring them. */
+/** Test seam: read the flag directly, so the event-driven binding path can
+ *  assert the flips instead of inferring them. */
 export const __isPageTornDownForTests = (): boolean => pageTornDown
 
 // Files upload progress callback type
