@@ -157,6 +157,16 @@ pub trait HarnessApp: Send + Sync + 'static {
     fn before_spawn(&self, _opts: &Self::Options) {}
 
     /// Render the config + decide the launch plan for this spawn.
+    ///
+    /// This MAY BE CALLED MORE THAN ONCE per `start()` — up to 5 times on the
+    /// child-death retry path: when a spawned child exits before becoming
+    /// healthy, the harness re-claims a fresh port and re-renders the plan with
+    /// the new `SpawnFacts.server_port` for the next attempt. The method MUST
+    /// therefore be IDEMPOTENT: the same `(opts, facts)` must yield the same
+    /// plan (same config text + launch args), and it must not allocate
+    /// per-call resources whose lifetime it expects to span the spawn — the
+    /// harness drops a failed attempt's `keep_alive` handles when that attempt
+    /// is retried.
     fn plan_spawn(&self, opts: &Self::Options, facts: &SpawnFacts) -> SpawnPlan;
 
     /// Health endpoint the readiness loop polls (relative to the base URL).
@@ -1102,7 +1112,17 @@ impl<A: HarnessApp> TestHarness<A> {
                     // diagnostics below see the complete stderr (e.g. the
                     // `BIND-FAILED` line) rather than a racy prefix.
                     let _ = child.wait();
-                    let _ = stderr_done.recv();
+                    // BOUNDED wait, deliberately: this arm is the retry of a
+                    // backstop that must itself be hard-bounded ("≤5 attempts"
+                    // is only true if no single attempt can hang forever).
+                    // EOF normally arrives immediately after `child.wait()`
+                    // returns, but if a grandchild inherited the stderr pipe
+                    // the drainer never sees EOF — an unbounded `recv()` would
+                    // hang `start()` for good even though the child is dead
+                    // and reaped. 10s is far past the immediate-EOF case; the
+                    // tail captured by then (possibly partial) is what the
+                    // diagnostics below use.
+                    let _ = stderr_done.recv_timeout(Duration::from_secs(10));
                     let stderr_tail_text = {
                         let tail = stderr_tail.lock().unwrap();
                         String::from_utf8_lossy(&tail).into_owned()

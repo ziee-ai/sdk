@@ -16,19 +16,31 @@
 //! A candidate is returned only when it is BOTH lock-acquired AND OS-probe-free,
 //! and every harness claimer — another thread, another process of one worktree,
 //! another worktree on the host — contends on the same key space, so two
-//! claimers can never receive the same port. `pg_try_advisory_lock` never
-//! blocks: a contended key simply falls through to the next candidate, which is
-//! what makes this a per-port lock and never a `start()` serialization.
+//! harness claimers can never receive the same port while the winner's lock
+//! session lives. `pg_try_advisory_lock` never blocks: a contended key simply
+//! falls through to the next candidate, which is what makes this a per-port
+//! lock and never a `start()` serialization.
 //!
 //! ## The probe
 //!
 //! Under the lock, the candidate is probed with `TcpListener::bind("127.0.0.1",
 //! <port>)` and dropped. A foreign plain listener (not a harness claimer) has
 //! no lock but owns the OS bind, so the probe refuses the port and the failed
-//! candidate's lock is released again. A competitor that binds AFTER the probe
-//! but BEFORE our child's bind cannot be excluded by the lock; the harness's
-//! child-liveness check + bounded re-claim backstop converts that case into a
-//! fresh port and a loud panic with diagnostics — never a silent aliasing.
+//! candidate's lock is released again.
+//!
+//! ## The residual this reservation does NOT close
+//!
+//! Harness-vs-harness aliasing — in-binary AND cross-process — is impossible
+//! under the reservation: every harness claimer contends on the same key space.
+//! The remaining residual is a NON-harness process stealing the port in the
+//! probe→child-bind window whose 200 answers the readiness poll while the
+//! harness's own child is STILL ALIVE and has not yet attempted bind: in that
+//! sub-case `poll_readiness` returns Ready (200 + `try_wait` alive), the
+//! reservation is released at Ready, and the child's later bind failure is NOT
+//! observed — there is no liveness check after the release. That sub-case is
+//! NOT closed by this fix: the backstop converts only the DEAD-child sequence
+//! (the child exits at bind) into a bounded re-claim + diagnostics panic; the
+//! alive-slow-child sequence stays silent.
 //!
 //! ## Boundaries
 //!
@@ -57,6 +69,14 @@
 //! what makes the template-build lock (see
 //! [`crate::TestHarness::start`]'s template builder) safe against a dead
 //! holder.
+//!
+//! The durability boundary is the flip side of that property: the reservation
+//! lasts EXACTLY as long as the holder's PG session. If that connection dies
+//! before the child binds (Postgres restart, idle/keepalive teardown, network
+//! blip on the shared cluster), exclusivity is silently lost and a second
+//! claimer may take the same port — the base race's window reopens. The
+//! backstop (child-death detection + bounded re-claim, in
+//! [`crate::TestHarness::start`]) is the recovery path for that case.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
