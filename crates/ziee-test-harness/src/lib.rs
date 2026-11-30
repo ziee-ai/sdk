@@ -53,6 +53,13 @@ pub use data_dir::{
     sweep_stale_test_data_dirs, DataDirSweepReport, PerTestDataDir, TEST_DATA_DIR_PREFIX,
 };
 
+/// The port-claim seam: [`port_reservation::claim_port`] must be exclusive
+/// across threads AND processes from the moment it returns until the caller's
+/// child has bound the port (see the module docs for the exclusivity contract).
+/// The eventual fix replaces ONLY the claim body — the call site in
+/// [`TestHarness::start`] and this module stay.
+pub mod port_reservation;
+
 /// Seam for [`fixtures::sync_probe::SyncProbe::open`]: the consuming app's thin
 /// `TestServer` shim implements this so the probe can build the
 /// `/sync/subscribe` URL without the fixture naming any app-side server type.
@@ -726,6 +733,22 @@ impl Drop for SpawnedServer {
     }
 }
 
+/// Test-only override for the NEXT [`TestHarness::start`] port pick: when set,
+/// `start()` hands this list's first port to [`port_reservation::claim_port`]
+/// instead of an OS pick. This is what makes the aliasing measurement
+/// DETERMINISTIC: the harness's pick is the seamed override `[P]` while a
+/// concurrent foreign process already holds `P` — i.e. exactly the "the probe
+/// saw it free" window a check-vs-reservation defect lives in.
+///
+/// `__`-prefixed + `#[doc(hidden)]`: for the crate's own measurement tests, not
+/// consumers.
+static PORT_PREFERENCE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+
+#[doc(hidden)]
+pub fn __set_port_preference_for_test(preference: Option<Vec<u16>>) {
+    *PORT_PREFERENCE.lock().unwrap() = preference;
+}
+
 /// The harness: an installed [`HarnessApp`] impl + the consumer's `manifest_dir`
 /// + the compile-context [`Variant`]. Construct once per test binary (a
 /// `OnceLock` in the consumer's shim) and call [`TestHarness::start`] per test.
@@ -759,10 +782,17 @@ impl<A: HarnessApp> TestHarness<A> {
         let test_id = Uuid::new_v4().to_string();
         let database_name = format!("test_db_{}", test_id.replace('-', "_"));
 
-        // OS-aware free-port reservation (avoids the "Address already in use"
-        // boot-timeout cluster a random pick caused).
-        let server_port =
-            portpicker::pick_unused_port().expect("No free TCP port available for TestServer");
+        // The port pick goes through the claim seam. The measurement tests pin
+        // it via `__set_port_preference_for_test`; otherwise the list is empty
+        // and the claim falls back to the picker.
+        // NOTE: today `claim_port` is a CHECK, not a RESERVATION — two
+        // concurrent spawns (in-binary or cross-process) can alias one port,
+        // and the loser's readiness poll is answered by the winner's server.
+        // The fix replaces only the `claim_port` body; this call site stays.
+        let server_port = {
+            let pref = PORT_PREFERENCE.lock().unwrap().clone();
+            crate::port_reservation::claim_port(pref.as_deref().unwrap_or(&[]))
+        };
 
         // Parse DATABASE_URL into connection parts.
         let db_url = admin_database_url();
