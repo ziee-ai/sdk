@@ -146,6 +146,52 @@ const isTauri = (): boolean =>
   typeof window !== 'undefined' &&
   Boolean((window as unknown as { __TAURI__?: unknown }).__TAURI__)
 
+// ─────────────────────── Page-teardown tracking ────────────────────────────
+//
+// A fetch still in flight when the document unloads (hard navigation / reload)
+// rejects in Chromium as `TypeError: Failed to fetch` — NOT as an AbortError —
+// so without this it reaches the `console.error` leg of `performCall`'s catch
+// and a page teardown logs a spurious error (boot requests still in flight
+// during a hard navigation: POST /api/mcp/agent/capabilities, GET
+// /api/processors/packages, the datatypes registry). Track teardown
+// explicitly: `pagehide` sets the flag; `pageshow` clears it, so a bfcache
+// restore (which does NOT fire another `load`) resumes genuine error logging
+// immediately.
+
+/** True from `pagehide` until the next `pageshow` (bfcache restore). */
+let pageTornDown = false
+
+/** Single-registration guard for the page-lifecycle listeners. */
+let pageTeardownTrackingBound = false
+
+/**
+ * Register the `pagehide`/`pageshow` teardown listeners once. A no-op outside a
+ * browser (SSR / node) and idempotent (a second call registers nothing).
+ * Auto-invoked at module load; exported so the collocated node:test can drive
+ * the real binding against a stubbed window.
+ */
+export const bindPageTeardownTracking = (): void => {
+  if (pageTeardownTrackingBound) return
+  if (typeof window === 'undefined') return
+  pageTeardownTrackingBound = true
+  window.addEventListener('pagehide', () => {
+    pageTornDown = true
+  })
+  window.addEventListener('pageshow', () => {
+    pageTornDown = false
+  })
+}
+bindPageTeardownTracking()
+
+/** Test seam: simulate a pagehide/pageshow transition without a DOM (node:test). */
+export const __setPageTornDownForTests = (value: boolean): void => {
+  pageTornDown = value
+}
+
+/** Test seam: read the flag directly, so the event-driven binding path
+ *  (`TEST-910-4`) can assert the flips instead of inferring them. */
+export const __isPageTornDownForTests = (): boolean => pageTornDown
+
 // Files upload progress callback type
 export interface FileUploadProgressCallback {
   __init?: (xhr: XMLHttpRequest) => void
@@ -805,6 +851,14 @@ const performCall = async <TResponse = unknown>(
     // Handle AbortErrors more gracefully - they're expected during cleanup
     if (error instanceof Error && error.name === 'AbortError') {
       console.log(`Request to ${endpointUrl} was aborted`)
+    } else if (pageTornDown) {
+      // The document is being torn down (pagehide fired, no pageshow restored
+      // the page): a fetch still in flight rejects here as `TypeError: Failed
+      // to fetch` — a teardown artifact, not a call the app should see as an
+      // error. Log at the same level as the abort branch; a failure before
+      // teardown (or after a bfcache pageshow restore) still hits the
+      // console.error leg below.
+      console.log(`Request to ${endpointUrl} was interrupted by page teardown`)
     } else {
       console.error(`Error calling endpoint ${endpointUrl}:`, error)
     }
