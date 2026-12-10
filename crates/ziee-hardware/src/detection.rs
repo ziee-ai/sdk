@@ -10,7 +10,7 @@ use super::types::{GPUComputeCapabilities, GPUDevice, GPUUsage};
 /// so on a default non-macOS build this is dead code — rustc's dead_code
 /// warning; gate it with the union of its callers' cfg so the -feature and
 /// macOS builds keep it verbatim.)
-#[cfg(any(feature = "gpu-detect", target_os = "macos"))]
+#[cfg(any(feature = "gpu-detect", target_os = "macos", test))]
 fn resolve_system_binary(name: &str) -> Option<std::path::PathBuf> {
     const TRUSTED_DIRS: &[&str] = &[
         "/usr/bin",
@@ -38,7 +38,7 @@ fn resolve_system_binary(name: &str) -> Option<std::path::PathBuf> {
 /// (cfg 2026-12-09, issue #24: same gate as resolve_system_binary — its only
 /// callers are gated by `gpu-detect`/`target_os = "macos"`, so the default
 /// build must not carry it.)
-#[cfg(any(feature = "gpu-detect", target_os = "macos"))]
+#[cfg(any(feature = "gpu-detect", target_os = "macos", test))]
 fn trusted_command(name: &str) -> Option<std::process::Command> {
     resolve_system_binary(name).map(std::process::Command::new)
 }
