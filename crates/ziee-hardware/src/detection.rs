@@ -6,6 +6,11 @@ use super::types::{GPUComputeCapabilities, GPUDevice, GPUUsage};
 /// every `Command::new("nvidia-smi")` etc inherits the server's PATH —
 /// a malicious prefix dir shadows the real binary. We now refuse to
 /// spawn from PATH and only try the well-known absolute locations.
+/// (cfg 2026-12-09, issue #24: every caller is gpu-detect- or macos-gated,
+/// so on a default non-macOS build this is dead code — rustc's dead_code
+/// warning; gate it with the union of its callers' cfg so the -feature and
+/// macOS builds keep it verbatim.)
+#[cfg(any(feature = "gpu-detect", target_os = "macos"))]
 fn resolve_system_binary(name: &str) -> Option<std::path::PathBuf> {
     const TRUSTED_DIRS: &[&str] = &[
         "/usr/bin",
@@ -30,6 +35,10 @@ fn resolve_system_binary(name: &str) -> Option<std::path::PathBuf> {
 /// known location. Callers that previously did
 /// `Command::new("nvidia-smi")` should switch to
 /// `trusted_command("nvidia-smi")` so PATH isn't consulted.
+/// (cfg 2026-12-09, issue #24: same gate as resolve_system_binary — its only
+/// callers are gated by `gpu-detect`/`target_os = "macos"`, so the default
+/// build must not carry it.)
+#[cfg(any(feature = "gpu-detect", target_os = "macos"))]
 fn trusted_command(name: &str) -> Option<std::process::Command> {
     resolve_system_binary(name).map(std::process::Command::new)
 }
@@ -96,6 +105,15 @@ pub fn detect_gpu_devices() -> Vec<GPUDevice> {
 
 /// Get GPU usage data using various methods
 pub fn get_gpu_usage_data() -> Vec<GPUUsage> {
+    // Every mutation below is behind `#[cfg(feature = "gpu-detect")]`, so the
+    // default build never mutates the vec — an ungated `let mut` warns
+    // "variable does not need to be mutable" (issue #24). Split the two
+    // configurations at the binding instead of allowing the lint.
+    #[cfg(not(feature = "gpu-detect"))]
+    {
+        return Vec::new();
+    }
+    #[cfg(feature = "gpu-detect")]
     let mut gpu_usage = Vec::new();
 
     // Try NVIDIA GPUs first using NVML
@@ -130,6 +148,7 @@ pub fn get_gpu_usage_data() -> Vec<GPUUsage> {
         }
     }
 
+    #[cfg(feature = "gpu-detect")]
     gpu_usage
 }
 
