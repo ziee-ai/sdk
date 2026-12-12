@@ -84,7 +84,11 @@ async fn main() {
                         .await;
                 }
                 admin.close().await;
-                println!("cargo:warning=ziee-seed: seed-only build DB → {db_name}");
+                // Informational, not a `cargo:warning`: cargo suppresses plain
+                // build-script stdout on success (the line stays in the
+                // failure dump) and the consumer's warnings channel (queue
+                // 245) counts `cargo:warning` notices as warnings.
+                println!("ziee-seed: seed-only build DB → {db_name}");
                 with_database(&base, &db_name)
             }
             Err(e) => {
