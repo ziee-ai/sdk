@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { ComponentRegistration } from '@ziee/framework/module-system/types'
 import { ModuleSystem } from '@ziee/framework/stores'
 import { initSync } from '@ziee/framework/sync'
@@ -61,6 +61,21 @@ export interface AppShellProps {
    * immediately (for apps that register modules synchronously before mount).
    */
   modulesReady?: Promise<void>
+
+  /**
+   * The per-module crash-boundary seam (owner-approved growth, FUP-187): a
+   * render prop for what a caught MODULE crash shows IN PLACE of the built-in
+   * `ModuleErrorFallback`. Receives the caught `error`, the boundary's
+   * `reset` (Try-again), and the failing module's registration `moduleId`.
+   *
+   * When omitted, the built-in `ModuleErrorFallback` renders (the historical
+   * behaviour — a visible, actionable per-module surface with Try again +
+   * Reload page). An app that owns a report/correlation affordance for module
+   * crashes supplies its own renderer here; nothing else about the per-module
+   * boundary changes (isolation, reset-on-navigation, loud caught-crash logs
+   * all stay shell-owned).
+   */
+  moduleErrorFallback?: (error: Error, reset: () => void, moduleId: string) => ReactNode
 }
 
 /**
@@ -75,7 +90,11 @@ export interface AppShellProps {
  * The shell hard-codes NO pages or modules: an app fills the slots (sidebar,
  * settings, routes) via the module system, and supplies its own branding/nav.
  */
-export function AppShell({ authStore, modulesReady }: AppShellProps) {
+export function AppShell({
+  authStore,
+  modulesReady,
+  moduleErrorFallback,
+}: AppShellProps) {
   // Gate rendering until modules are registered (async lazy-glob discovery).
   // Until then the router / theme store / slots don't exist yet, so we render a
   // minimal, theme-independent placeholder. `true` immediately when no promise
@@ -110,7 +129,26 @@ export function AppShell({ authStore, modulesReady }: AppShellProps) {
     return <div data-testid="app-root" className="h-full" />
   }
 
-  return <AppShellBody sortedComponents={sortedComponents} />
+  return (
+    <AppShellBody
+      sortedComponents={sortedComponents}
+      moduleErrorFallback={moduleErrorFallback}
+    />
+  )
+}
+
+/**
+ * The default per-module crash surface (the historical behaviour): the
+ * built-in `ModuleErrorFallback`, self-contained and in-flow.
+ */
+function defaultModuleErrorFallback(
+  error: Error,
+  reset: () => void,
+  moduleId: string,
+): ReactNode {
+  return (
+    <ModuleErrorFallback error={error} reset={reset} moduleId={moduleId} />
+  )
 }
 
 /**
@@ -119,8 +157,10 @@ export function AppShell({ authStore, modulesReady }: AppShellProps) {
  */
 function AppShellBody({
   sortedComponents,
+  moduleErrorFallback,
 }: {
   sortedComponents: ComponentRegistration[]
+  moduleErrorFallback?: AppShellProps['moduleErrorFallback']
 }) {
   // Prefetch lazy-loaded modules when the browser is idle
   usePrefetchModules()
@@ -129,6 +169,7 @@ function AppShellBody({
   // above the router (which is itself one of the module components below), so
   // `useLocation` is not available here — see `useHistoryEpoch`.
   const historyEpoch = useHistoryEpoch()
+  const renderFallback = moduleErrorFallback ?? defaultModuleErrorFallback
 
   return (
     <ThemeProvider>
@@ -144,14 +185,13 @@ function AppShellBody({
             // its crash emptied the document with no message and no way back.
             // Keeping the fallback per-module preserves the isolation half of the
             // contract: a non-router module failing still leaves the shell and
-            // every sibling module rendering normally.
-            fallback={(error, reset) => (
-              <ModuleErrorFallback
-                error={error}
-                reset={reset}
-                moduleId={comp.id}
-              />
-            )}
+            // every sibling module rendering normally. The app may replace the
+            // SURFACE via `AppShellProps.moduleErrorFallback` (the whole surface
+            // of the boundary — never the boundary itself, its reset semantics
+            // or its loud logging).
+            fallback={(error, reset) =>
+              renderFallback(error, reset, comp.id)
+            }
           >
             <ConditionalComponent registration={comp} />
           </AppErrorBoundary>
