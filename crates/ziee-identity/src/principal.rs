@@ -36,6 +36,17 @@ pub trait Principal {
         None
     }
 
+    /// The clinic scope of this identity's session, within its account.
+    /// `None` = unknown or account-scope-only: a `None` principal never
+    /// matches a clinic-scoped audience (`deliver`'s `Clinic` arm compares
+    /// `clinic_id() == Some(audience_clinic_id)` after the account equality,
+    /// so `None` fails closed). Same defaulted-accessor discipline as
+    /// [`Self::account_id`] — the honest answer, never a fabricated
+    /// `Uuid::nil()`.
+    fn clinic_id(&self) -> Option<Uuid> {
+        None
+    }
+
     /// The identity's directly-granted permission strings.
     fn direct_permissions(&self) -> &[String];
 
@@ -212,6 +223,51 @@ mod tests {
         }
         fn account_id(&self) -> Option<Uuid> {
             self.account
+        }
+    }
+
+    /// TEST-1 (FUP-1007 — the SDK clinic-scoped sync audience) [covers: the
+    /// clinic-audience pin] — `Principal::clinic_id()` is a DEFAULTED accessor
+    /// (same discipline as `account_id`): an impl that does not override it
+    /// honestly reports `None` — a clinic-unknown principal never matches a
+    /// clinic-scoped audience (fail-closed) — and an explicit override wins.
+    #[test]
+    fn principal_clinic_id_accessor_reports_the_configured_clinic() {
+        // Default half: a principal that does not override clinic_id() reports
+        // None — never a fabricated Uuid::nil().
+        let p = TestPrincipal {
+            admin: false,
+            direct: v(&["users::read"]),
+            groups: vec![],
+        };
+        assert_eq!(p.clinic_id(), None, "default accessor reports None (clinic unknown)");
+
+        // Override half: an explicit impl returns the configured clinic, and a
+        // second instance carrying a different clinic reports its own.
+        let a = Uuid::from_u128(0xC1);
+        let b = Uuid::from_u128(0xC2);
+        let pa = Cliniced { clinic: Some(a), direct: v(&[]) };
+        let pb = Cliniced { clinic: Some(b), direct: v(&[]) };
+        assert_eq!(pa.clinic_id(), Some(a), "the accessor reports the configured clinic");
+        assert_eq!(pb.clinic_id(), Some(b), "a different instance reports its own clinic");
+        assert_ne!(pa.clinic_id(), pb.clinic_id(), "two clinics stay distinct");
+    }
+
+    /// A `Principal` that overrides `clinic_id()` — the explicit-override half
+    /// of the clinic-accessor pin.
+    struct Cliniced {
+        clinic: Option<Uuid>,
+        direct: Vec<String>,
+    }
+    impl Principal for Cliniced {
+        fn is_admin(&self) -> bool {
+            false
+        }
+        fn direct_permissions(&self) -> &[String] {
+            &self.direct
+        }
+        fn clinic_id(&self) -> Option<Uuid> {
+            self.clinic
         }
     }
 }

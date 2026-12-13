@@ -6,7 +6,8 @@
 //! user** — but delivery is authorized by the AUDIENCE, not the connection's
 //! existence: a `publish` targets exactly one user's connections, an
 //! account-scoped permission-holding subset, one account's connections
-//! (`Tenant`), or everyone — a change to user A's data is never delivered to
+//! (`Tenant`), one clinic's connections of one account (`Clinic` — FUP-1007),
+//! or everyone — a change to user A's data is never delivered to
 //! user B, and (sdk#24 / memo-335 §1, queue 417sync) a frame published for
 //! account X is never delivered to a principal of account Y, even an admin of
 //! Y holding the permission. Single-process / single-Postgres today; a
@@ -14,7 +15,8 @@
 //!
 //! The registry is generic over the app's per-connection permission snapshot
 //! `P: `[`Principal`] — ziee installs a `SyncConnPrincipal { user, groups,
-//! account_id }` — and the framework never names ziee's concrete `User`/`Group`.
+//! account_id, clinic_id }` — and the framework never names ziee's concrete
+//! `User`/`Group`.
 //! It also never names ziee's wire types: `deliver` takes an already-serialized
 //! axum SSE [`Event`], and the session fan-out obtains each per-user event from
 //! an app [`SyncEntityKind`](super::SyncEntityKind).
@@ -214,8 +216,13 @@ impl<P: Principal + Send + 'static> SyncRegistry<P> {
     /// audience's `account_id` BEFORE the permission check, so `is_admin()`
     /// never bypasses it — cross-tenant is cross-tenant regardless of admin
     /// (INV-3). The `Tenant(account_id)` arm is the tenant-scoped broadcast
-    /// (that account's connections, no permission check). A principal that
-    /// reports `None` never matches either tenant-scoped arm (fail-closed).
+    /// (that account's connections, no permission check) and the
+    /// `Clinic { account_id, clinic_id }` arm (FUP-1007) is the clinic-scoped
+    /// broadcast (that account's connections at that clinic, no permission
+    /// check — clinic equality is checked AFTER the account equality, so a
+    /// foreign-account principal at the same clinic never matches). A
+    /// principal that reports `None` for either operand never matches the
+    /// tenant- or clinic-scoped arm (fail-closed).
     pub fn deliver(&self, audience: Audience, event: Event, origin_conn: Option<ConnId>) {
         let sse: Event = event;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -275,6 +282,25 @@ impl<P: Principal + Send + 'static> SyncRegistry<P> {
                     // skipped via the shared `try_send` origin check.
                     for (cid, conn) in clients.iter() {
                         if conn.principal.account_id() == Some(account_id) {
+                            try_send(cid, conn);
+                        }
+                    }
+                }
+                Audience::Clinic { account_id, clinic_id } => {
+                    // Clinic-scoped broadcast (FUP-1007, the work-engine
+                    // WORK-ENGINE-SYNC-1 narrow): every connection whose
+                    // principal account equals the tenant AND whose session
+                    // clinic equals the audience's clinic — no permission
+                    // check; origin skipped via the shared `try_send` origin
+                    // check. TENANT EQUALITY FIRST (INV-3, same as the Perm
+                    // arm): a principal of another account never matches even
+                    // at the same clinic, and a clinic-unknown (`None`)
+                    // principal never matches (fail-closed — never a
+                    // fabricated `Uuid::nil()`).
+                    for (cid, conn) in clients.iter() {
+                        if conn.principal.account_id() == Some(account_id)
+                            && conn.principal.clinic_id() == Some(clinic_id)
+                        {
                             try_send(cid, conn);
                         }
                     }
@@ -463,17 +489,20 @@ mod tests {
 
     /// A framework-side stand-in for ziee's `SyncConnPrincipal`: the routing
     /// logic depends only on `Principal::{is_admin, has_permission,
-    /// account_id}`, so this collapses direct + group permissions into a single
-    /// string set (the union semantics themselves are covered by ziee's
-    /// `check_permission_union` tests). Group-derived routing is still
+    /// account_id, clinic_id}`, so this collapses direct + group permissions
+    /// into a single string set (the union semantics themselves are covered by
+    /// ziee's `check_permission_union` tests). Group-derived routing is still
     /// exercised via the `active_group_permissions` override below. `account`
     /// is the tenant/account half (DEC-1: explicit `Some(..)`; `None` = unknown
-    /// → never matches a tenant-scoped audience).
+    /// → never matches a tenant-scoped audience); `clinic` is the clinic half
+    /// (FUP-1007: `None` = clinic-unknown → never matches a clinic-scoped
+    /// audience, fail-closed).
     struct TestPrincipal {
         admin: bool,
         direct: Vec<String>,
         groups: Vec<Vec<String>>,
         account: Option<Uuid>,
+        clinic: Option<Uuid>,
     }
 
     impl Principal for TestPrincipal {
@@ -489,6 +518,9 @@ mod tests {
         fn account_id(&self) -> Option<Uuid> {
             self.account
         }
+        fn clinic_id(&self) -> Option<Uuid> {
+            self.clinic
+        }
     }
 
     /// A principal whose account is unknown (`None`): the default half of the
@@ -501,6 +533,24 @@ mod tests {
     fn principal_at(account: Option<Uuid>, admin: bool, perms: Vec<&str>) -> TestPrincipal {
         TestPrincipal {
             account,
+            clinic: None,
+            admin,
+            direct: perms.into_iter().map(String::from).collect(),
+            groups: Vec::new(),
+        }
+    }
+
+    /// A principal carrying BOTH a tenant/account and a clinic (FUP-1007 —
+    /// the clinic-scoped audience's matching operand).
+    fn principal_clinic_at(
+        account: Option<Uuid>,
+        clinic: Option<Uuid>,
+        admin: bool,
+        perms: Vec<&str>,
+    ) -> TestPrincipal {
+        TestPrincipal {
+            account,
+            clinic,
             admin,
             direct: perms.into_iter().map(String::from).collect(),
             groups: Vec::new(),
@@ -778,6 +828,7 @@ mod tests {
             direct: Vec::new(),
             groups: vec![group_perms.into_iter().map(String::from).collect()],
             account,
+            clinic: None,
         };
         let c = ClientConn {
             user_id,
@@ -820,6 +871,76 @@ mod tests {
         assert!(
             !got(&mut rx_b),
             "a DIFFERENT-account connection receives ZERO, even as an admin/perm holder"
+        );
+    }
+
+    /// TEST-10 (FUP-1007 — the SDK clinic-scoped sync audience) [acceptance]
+    /// [covers: the work-engine clinic audience] — `Audience::Clinic {
+    /// account_id, clinic_id }` delivers to EVERY connection whose principal
+    /// account equals `account_id` AND whose `clinic_id()` equals `clinic_id`
+    /// (the clinic-scoped broadcast: no permission check, origin skipped via
+    /// the shared `try_send` closure), while (a) a connection of the SAME
+    /// account at a DIFFERENT clinic receives ZERO (the frozen plan's
+    /// clinic-B negative), (b) a connection of a DIFFERENT account at the
+    /// SAME clinic receives ZERO (tenant equality first — INV-3), and (c) a
+    /// principal reporting `None` clinic receives ZERO (fail-closed).
+    #[test]
+    fn clinic_arm_delivers_to_same_clinic_of_that_account_and_isolates_other_clinics_and_accounts() {
+        let (acct_a, acct_b) = (Uuid::from_u128(10_000), Uuid::from_u128(20_000));
+        let (clinic_a, clinic_b) = (Uuid::from_u128(10_100), Uuid::from_u128(20_100));
+        let reg = empty_registry();
+        // A's connections: one at clinic A (the intended recipient), one at
+        // clinic B (the plan's c4 negative), one with NO clinic (fail-closed).
+        let (c_a1, mut rx_a1) =
+            conn(Uuid::new_v4(), principal_clinic_at(Some(acct_a), Some(clinic_a), false, vec![]));
+        let (c_a2, mut rx_a2) =
+            conn(Uuid::new_v4(), principal_clinic_at(Some(acct_a), Some(clinic_b), false, vec![]));
+        let (c_an, mut rx_an) = conn(Uuid::new_v4(), principal_at(Some(acct_a), false, vec![]));
+        // B's admin/perm holder at the SAME clinic A — tenant equality FIRST.
+        let (c_b, mut rx_b) = conn(
+            Uuid::new_v4(),
+            principal_clinic_at(Some(acct_b), Some(clinic_a), true, vec!["x::read"]),
+        );
+        let id_a1 = Uuid::new_v4();
+        reg.register(id_a1, c_a1).unwrap();
+        reg.register(Uuid::new_v4(), c_a2).unwrap();
+        reg.register(Uuid::new_v4(), c_an).unwrap();
+        reg.register(Uuid::new_v4(), c_b).unwrap();
+
+        // Origin skipped even in the clinic broadcast arm.
+        reg.deliver(
+            Audience::Clinic { account_id: acct_a, clinic_id: clinic_a },
+            dummy_event(),
+            Some(id_a1),
+        );
+
+        assert!(!got(&mut rx_a1), "the originating connection is skipped (self-echo)");
+        assert!(
+            !got(&mut rx_a2),
+            "clinic B's same-account connection receives ZERO for clinic A's frame"
+        );
+        assert!(
+            !got(&mut rx_an),
+            "a clinic-unknown (None) principal receives ZERO — fail-closed, never a Uuid::nil() match"
+        );
+        assert!(
+            !got(&mut rx_b),
+            "a DIFFERENT-account connection at the SAME clinic receives ZERO — tenant equality first, even as an admin/perm holder"
+        );
+
+        // The positive: ANOTHER connection of the same account at the same
+        // clinic (the assignee's second device) receives.
+        let (c_a3, mut rx_a3) =
+            conn(Uuid::new_v4(), principal_clinic_at(Some(acct_a), Some(clinic_a), false, vec![]));
+        reg.register(Uuid::new_v4(), c_a3).unwrap();
+        reg.deliver(
+            Audience::Clinic { account_id: acct_a, clinic_id: clinic_a },
+            dummy_event(),
+            None,
+        );
+        assert!(
+            got(&mut rx_a3),
+            "a different connection of the same account at the same clinic receives"
         );
     }
 
