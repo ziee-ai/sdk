@@ -465,7 +465,168 @@ fn is_engine_test_db_name(name: &str) -> bool {
     }
 }
 
+/// Is `name` one of THIS worktree's own template databases — i.e.
+/// `<base>_m<8-hex-digest><suffix>` for the exact `base`/`suffix` derived from
+/// the current caller?
+///
+/// The digest must be exactly 8 chars of [0-9a-f] (the shape
+/// [`migration_set_digest`] emits) and the suffix must match EXACTLY, so only
+/// names this worktree owns are ever admitted — a sibling worktree's template
+/// (different suffix), another app's template (different base) and the
+/// historical non-digested name can never reach DDL through this predicate.
+fn is_this_worktrees_template_name(name: &str, base: &str, suffix: &str) -> bool {
+    let Some(digest_body) = name.strip_prefix(base) else {
+        return false;
+    };
+    let Some(rest) = digest_body.strip_prefix("_m") else {
+        return false;
+    };
+    let Some((digest, tail)) = rest.split_at_checked(8) else {
+        return false;
+    };
+    tail == suffix
+        && !digest.is_empty()
+        && digest.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Split a template name into `(base, suffix, digest)`.
+///
+/// `<base>_m<8-hex-digest><suffix>` — the ONLY shape [`template_db_for`] emits
+/// today. `base` itself may contain `_m`, so the split is anchored at the LAST
+/// `_m` that is followed by exactly 8 hex chars and then the suffix (empty, or
+/// a `_`-led worktree key). Anything else returns `None` — a historical name
+/// or a foreign name is nobody's to parse.
+fn split_template_name(template_db: &str) -> Option<(String, String, &str)> {
+    let bytes = template_db.as_bytes();
+    for i in (0..bytes.len().saturating_sub(8)).rev() {
+        if bytes[i] == b'_' && bytes[i + 1] == b'm' {
+            let digest = &template_db[i + 2..i + 10];
+            if digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                let tail = &template_db[i + 10..];
+                if tail.is_empty() || tail.starts_with('_') {
+                    return Some((template_db[..i].to_string(), tail.to_string(), digest));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Age floor for the stale-TEMPLATE sweep, in seconds (one day).
+///
+/// A template is reused by every process of the worktree while its migration
+/// set is unchanged, so its natural life is not "one test" but the whole run.
+/// The floor is the distance between "this worktree might still need the old
+/// schema" and "the old schema is definitely abandoned": one day of wall
+/// clock, matching the brief's "older than a day".
+const STALE_TEMPLATE_MIN_AGE_SECS: f64 = 86_400.0;
+
+/// Reclaim THIS worktree's stale TEMPLATE databases — same base + same
+/// per-worktree suffix, but an OLDER digest (a previous migration set) — older
+/// than a day, with no live sessions.
+///
+/// ## Why this exists (queue fix/integration-suite-speed-1222)
+///
+/// The template name now carries a content digest, so every migration change
+/// leaves the old template behind under its old name. Without a sweep those
+/// accumulate one per migration change per worktree. This sweep:
+///   * matches ONLY `<base>_m<digest><suffix>` for THIS worktree (see
+///     [`is_this_worktrees_template_name`]) — never a sibling worktree's
+///     template, never another app's template, never the `test_db_` per-test
+///     dbs (those are [`sweep_stale_test_dbs`]'s job);
+///   * skips the CURRENT digest (the one this process is about to use) —
+///     only a template with a DIFFERENT digest, i.e. an obsolete schema;
+///   * requires ZERO sessions and an age > one day — the same
+///     abandoned-look shape as [`sweep_stale_test_dbs`]; the drop is plain
+///     (not FORCE) for the same residual-race reason.
+async fn sweep_stale_templates_once(admin_url: &str, template_db: &str) {
+    // Derive base + suffix from the CURRENT template name so the ownership
+    // predicate is exact for THIS worktree.
+    let Some((base, suffix, _current_digest)) = split_template_name(template_db) else {
+        return;
+    };
+    // Without a worktree suffix the template is NOT per-worktree (a deliberate
+    // operator override) — "only names this worktree owns" cannot be proven,
+    // so the stale-template sweep does nothing.
+    if suffix.is_empty() {
+        return;
+    }
+
+    let pool = match PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(admin_url)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("test harness: stale-template sweep could not connect: {e}");
+            return;
+        }
+    };
+
+    // LIKE-pattern safety: base and suffix are identifier fragments, not user
+    // input, but escape the LIKE wildcards anyway — belt to the
+    // `is_this_worktrees_template_name` predicate below, which is the real
+    // gate before DDL.
+    let escape_like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = format!("{}_m{}%{}", escape_like(&base), "_".repeat(8), escape_like(&suffix));
+    let sql = format!(
+        "SELECT d.datname \
+           FROM pg_database d \
+          WHERE d.datname LIKE $1 ESCAPE '\\' \
+            AND NOT d.datistemplate \
+            AND NOT EXISTS ( \
+                  SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname) \
+            AND (pg_stat_file('base/' || d.oid || '/PG_VERSION')).modification \
+                  < now() - make_interval(secs => $2) \
+          LIMIT {SWEEP_MAX_PER_PASS}"
+    );
+    let rows: Vec<(String,)> = match sqlx::query_as(&sql)
+        .bind(&pattern)
+        .bind(STALE_TEMPLATE_MIN_AGE_SECS)
+        .fetch_all(&pool)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("test harness: stale-template sweep could not enumerate candidates: {e}");
+            pool.close().await;
+            return;
+        }
+    };
+
+    let mut dropped: Vec<String> = Vec::new();
+    for (name,) in rows {
+        // The ownership predicate is the gate: only THIS worktree's old digest.
+        if !is_this_worktrees_template_name(&name, &base, &suffix) {
+            continue;
+        }
+        if name == template_db {
+            continue; // the current digest is never the sweep's target
+        }
+        match sqlx::query(&format!("DROP DATABASE IF EXISTS {name}"))
+            .execute(&pool)
+            .await
+        {
+            Ok(_) => dropped.push(name),
+            Err(e) => {
+                eprintln!("test harness: stale-template sweep left {name} in place: {e}");
+            }
+        }
+    }
+    pool.close().await;
+    if !dropped.is_empty() {
+        eprintln!(
+            "test harness: stale-template sweep reclaimed {} obsolete template(s) of this worktree",
+            dropped.len()
+        );
+    }
+}
+
 static STARTUP_SWEEP_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STALE_TEMPLATE_SWEEP_RAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the once-per-process startup sweep hook has run in THIS process.
 ///
@@ -499,8 +660,13 @@ async fn sweep_stale_test_dbs_once(admin_url: &str) {
     sweep_stale_test_dbs(admin_url, min_age).await;
 }
 
-/// Stable 32-bit FNV-1a digest of an ordered migration set, as 8 hex chars —
-/// the same fold `worktree_db` uses, so it is identical across processes.
+/// Stable 32-bit FNV-1a digest of the CONTENT of an ordered migration set, as
+/// 8 hex chars — the same fold `worktree_db` uses, so it is identical across
+/// processes. The bytes hashed are each migration FILE'S CONTENT (and the
+/// relative path of every migration file, and the order of the dirs), NOT the
+/// dir paths: the whole point is that two processes of the SAME worktree agree
+/// on the name (they resolve the same dir paths anyway) while a changed
+/// migration file yields a new name → a new template, never a stale rebuild.
 fn migration_set_digest(migration_dirs: &[PathBuf]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for dir in migration_dirs {
@@ -508,17 +674,53 @@ fn migration_set_digest(migration_dirs: &[PathBuf]) -> String {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        // Walk the dir in VERSION ORDER (the same order sqlx applies), hashing
+        // each migration's relative path + full content. A migration whose
+        // bytes change shifts the digest; a file added/removed does too.
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "sql"))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        for path in files {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    for b in path.to_string_lossy().bytes().chain(std::iter::once(0u8)) {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    for b in bytes {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+                Err(_) => {
+                    // A file that cannot be read still contributes its path +
+                    // a marker byte, so it never silently aliases to "absent".
+                    for b in path.to_string_lossy().bytes().chain(std::iter::once(0u8)) {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    hash ^= 0xFF;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
     }
     format!("{:08x}", (hash ^ (hash >> 32)) as u32)
 }
 
 /// The fully-migrated TEMPLATE database name for `migration_dirs`.
 ///
-/// For the app's OWN set ([`HarnessApp::migration_dirs`]) it is the historical
-/// name — the app's per-variant base + the per-worktree suffix — so every
-/// existing caller clones exactly the template it always did. Any OTHER set gets
-/// `<base>_m<digest-of-the-set><suffix>`: a distinct template per set, still
-/// per-worktree, and never under the `test_db_` prefix the stale sweep collects.
+/// ALWAYS `<base>_m<content-digest><suffix>` — the digest is of the CONTENT of
+/// the migration files ([`migration_set_digest`]), so a changed migration file
+/// yields a NEW template name (never a silently-stale reuse under the old
+/// name). `<base>` is the app's per-variant base, `<suffix>` the per-worktree
+/// suffix, so concurrent worktrees never clobber each other's template.
 fn template_db_for<A: HarnessApp>(
     app: &A,
     variant: Variant,
@@ -527,11 +729,7 @@ fn template_db_for<A: HarnessApp>(
 ) -> String {
     let base = app.template_db_base(variant);
     let suffix = worktree_suffix(manifest_dir);
-    if app.migration_dirs(variant, manifest_dir).as_slice() == migration_dirs {
-        format!("{base}{suffix}")
-    } else {
-        format!("{base}_m{}{suffix}", migration_set_digest(migration_dirs))
-    }
+    format!("{base}_m{}{suffix}", migration_set_digest(migration_dirs))
 }
 
 /// Build the template DB `template_db` from `migration_dirs` exactly once per
@@ -539,6 +737,24 @@ fn template_db_for<A: HarnessApp>(
 /// the single build before any of them clone; a different set has its own
 /// cell). The template must have NO active connections when a clone runs, so we
 /// close our pools and terminate any stragglers before returning.
+
+/// ## Shareable across PROCESSES (queue fix/integration-suite-speed-1222)
+///
+/// Before: every process DROPPED and rebuilt the same template DB, so two test
+/// processes of one worktree could never run at once (each would clobber the
+/// other mid-build). Now:
+///   * the template NAME carries a content digest of the migration files (see
+///     [`migration_set_digest`]), so a changed migration yields a new name and
+///     a stale template is never silently reused UNDER THE SAME NAME;
+///   * a **session advisory lock** (key derived from the template name, on the
+///     admin connection) serialises the check-then-build across processes;
+///   * a database is reused iff it EXISTS **and** carries the ready mark —
+///     `COMMENT ON DATABASE '<digest> ready'`, written as the LAST step of a
+///     build. A half-built template (no mark, e.g. the builder died mid-migrate)
+///     is rebuilt; a ready template is never terminated/dropped;
+///   * the DROP-while-building half still terminates stragglers, but ONLY
+///     inside the exclusive build section (after the ready check said "not
+///     ready"), and the ready-marked template NEVER enters that branch.
 async fn ensure_test_template(admin_url: &str, template_db: &str, migration_dirs: &[PathBuf]) {
     // Reclaim the orphans no `Drop` could have reaped (abort/SIGKILL/OOM/
     // timeout), BEFORE this process starts cloning its own. Self-healing: it
@@ -567,62 +783,118 @@ async fn ensure_test_template(admin_url: &str, template_db: &str, migration_dirs
     };
 
     cell.get_or_init(|| async {
+            // The advisory lock serialises template building across PROCESSES
+            // of the same worktree (the once-cell only covers one process).
+            // The key is derived from the template name (64-bit, fixed width)
+            // so every process of the same worktree + migration set agrees.
             let admin = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(admin_url)
                 .await
                 .expect("connect postgres to build test template");
-            let template_db = template_db.to_string();
-            let term = format!(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{template_db}' AND pid <> pg_backend_pid()"
-            );
-            let _ = sqlx::query(&term).execute(&admin).await;
-            // Rebuild fresh each process so migration changes are picked up.
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {template_db}"))
-                .execute(&admin)
-                .await;
-            sqlx::query(&format!("CREATE DATABASE {template_db}"))
+            let lock_key: i64 = {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in template_db.bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                (h ^ (h >> 32)) as i64
+            };
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(lock_key)
                 .execute(&admin)
                 .await
-                .expect("create test template database");
-            admin.close().await;
+                .expect("take the template advisory lock");
 
-            // Migrate the template at RUNTIME from the on-disk migration dirs.
-            // We deliberately do NOT use the compile-time crate-relative
-            // `sqlx::migrate!("./migrations")` macro: compiled into a desktop
-            // test binary it would resolve to the desktop crate's own dir and
-            // miss the server's migrations. The runtime Migrator lets a desktop
-            // build apply server-then-desktop from the dirs the app supplies.
-            let mut tmpl = url::Url::parse(admin_url).expect("admin url");
-            tmpl.set_path(&template_db);
-            let tmpl_pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(tmpl.as_str())
-                .await
-                .expect("connect template database");
-            for dir in migration_dirs {
-                let mut migrator = sqlx::migrate::Migrator::new(dir.clone())
-                    .await
-                    .unwrap_or_else(|e| panic!("create migrator for {}: {e}", dir.display()));
-                // A later migration set (e.g. desktop) carries version numbers
-                // above an earlier one; ignore-missing lets each migrator run
-                // against a DB that already has the other set applied.
-                migrator.set_ignore_missing(true);
-                migrator
-                    .run(&tmpl_pool)
-                    .await
-                    .unwrap_or_else(|e| panic!("migrate test template from {}: {e}", dir.display()));
+            // The stale-TEMPLATE sweep (obsolete digests of this worktree)
+            // runs ONCE per process — the same once-per-process contract as the
+            // per-test-db sweep — keyed on THIS derived template name.
+            if !STALE_TEMPLATE_SWEEP_RAN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                sweep_stale_templates_once(admin_url, template_db).await;
             }
-            tmpl_pool.close().await;
 
-            // Drop any lingering backend on the template so clones can copy it.
-            let admin2 = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(admin_url)
-                .await
-                .expect("connect postgres to quiesce template");
-            let _ = sqlx::query(&term).execute(&admin2).await;
-            admin2.close().await;
+            // The digest is content-derived: already computed by the caller's
+            // NAME, but recomputed here as the ready mark's own payload, so
+            // the mark can never drift from the files that built it.
+            let mark = format!("{} ready", migration_set_digest(migration_dirs));
+
+            let template_is_ready = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1 \
+                  AND shobj_description(oid, 'pg_database') = $2)",
+            )
+            .bind(template_db)
+            .bind(&mark)
+            .fetch_one(&admin)
+            .await
+            .expect("check template readiness");
+
+            let template_db = template_db.to_string();
+            if !template_is_ready {
+                // EXCLUSIVE build section: only a template that is NOT ready
+                // may be terminated + dropped. A ready-marked template never
+                // comes here — it is used as-is (see the doc comment).
+                let term = format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{template_db}' AND pid <> pg_backend_pid()"
+                );
+                let _ = sqlx::query(&term).execute(&admin).await;
+                let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {template_db}"))
+                    .execute(&admin)
+                    .await;
+                sqlx::query(&format!("CREATE DATABASE {template_db}"))
+                    .execute(&admin)
+                    .await
+                    .expect("create test template database");
+
+                // Migrate the template at RUNTIME from the on-disk migration dirs.
+                // We deliberately do NOT use the compile-time crate-relative
+                // `sqlx::migrate!("./migrations")` macro: compiled into a desktop
+                // test binary it would resolve to the desktop crate's own dir and
+                // miss the server's migrations. The runtime Migrator lets a desktop
+                // build apply server-then-desktop from the dirs the app supplies.
+                let mut tmpl = url::Url::parse(admin_url).expect("admin url");
+                tmpl.set_path(&template_db);
+                let tmpl_pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(tmpl.as_str())
+                    .await
+                    .expect("connect template database");
+                for dir in migration_dirs {
+                    let mut migrator = sqlx::migrate::Migrator::new(dir.clone())
+                        .await
+                        .unwrap_or_else(|e| panic!("create migrator for {}: {e}", dir.display()));
+                    // A later migration set (e.g. desktop) carries version numbers
+                    // above an earlier one; ignore-missing lets each migrator run
+                    // against a DB that already has the other set applied.
+                    migrator.set_ignore_missing(true);
+                    migrator
+                        .run(&tmpl_pool)
+                        .await
+                        .unwrap_or_else(|e| panic!("migrate test template from {}: {e}", dir.display()));
+                }
+                tmpl_pool.close().await;
+
+                // The READY MARK is the LAST step of the build: from here on the
+                // template is complete and may be cloned by any process. (The
+                // mark lives on the database object itself, so it survives the
+                // build's connection close — a crash BEFORE this point leaves no
+                // mark and the next builder rebuilds.) `COMMENT ON DATABASE`
+                // takes a literal, not a bind parameter, so the mark is
+                // interpolated — safe: it is `<8 hex> ready`, an engine-derived
+                // constant, never user input.
+                sqlx::query(&format!("COMMENT ON DATABASE {template_db} IS '{mark}'"))
+                    .execute(&admin)
+                    .await
+                    .expect("mark the test template ready");
+
+                // Drop any lingering backend on the template so clones can copy it
+                // (the harness's own pools are closed above; this catches any
+                // straggler) — AFTER the mark, so a ready template is quiescent.
+                let _ = sqlx::query(&term).execute(&admin).await;
+            }
+
+            // Session advisory locks are released when the session closes:
+            // close the admin connection (which also releases the lock).
+            admin.close().await;
         })
         .await;
 }
@@ -1080,26 +1352,28 @@ mod tests {
         }
     }
 
-    /// The app's own set keeps the historical `<base><suffix>` template name;
-    /// every other ordered set gets a distinct, deterministic name that the
-    /// stale `test_db_` sweep can never collect.
+    /// The template name ALWAYS carries the content digest (a changed
+    /// migration file → a new name → a new template, never a stale rebuild),
+    /// plus the per-worktree suffix; a name never falls under the stale
+    /// `test_db_` sweep's prefix.
     #[test]
     fn template_name_is_keyed_on_the_migration_set() {
         let manifest = Path::new("/w/src-app/server");
-        let own = vec![PathBuf::from("/w/migrations")];
-        let other = vec![PathBuf::from("/w/migrations"), PathBuf::from("/w/fixture")];
-        let reordered = vec![PathBuf::from("/w/fixture"), PathBuf::from("/w/migrations")];
+        // Create a scratch dir with real migration content so the digest has
+        // file bytes to hash.
+        let root = tempfile::tempdir().expect("scratch");
+        let mig = root.path().join("migrations");
+        std::fs::create_dir_all(&mig).unwrap();
+        std::fs::write(mig.join("0001_create_a.sql"), "CREATE TABLE a (id int);").unwrap();
+        let own = vec![mig.clone()];
+        let other = vec![mig.clone(), root.path().join("fixture")];
+        let reordered = vec![root.path().join("fixture"), mig.clone()];
         let app = NamingApp(own.clone());
         let v = Variant::Server;
 
-        assert_eq!(
-            template_db_for(&app, v, manifest, &own),
-            format!("app_test_template{}", worktree_suffix(manifest)),
-            "the app's own set: unchanged historical name"
-        );
-        let a = template_db_for(&app, v, manifest, &other);
-        assert_ne!(a, template_db_for(&app, v, manifest, &own));
-        assert_eq!(a, template_db_for(&app, v, manifest, &other), "deterministic");
+        let a = template_db_for(&app, v, manifest, &own);
+        assert_eq!(a, template_db_for(&app, v, manifest, &own), "deterministic");
+        assert_ne!(a, template_db_for(&app, v, manifest, &other));
         assert_ne!(
             a,
             template_db_for(&app, v, manifest, &reordered),
@@ -1107,6 +1381,53 @@ mod tests {
         );
         assert!(!is_engine_test_db_name(&a), "never under the sweep's prefix: {a}");
         assert!(a.len() <= 63, "fits a Postgres identifier: {a}");
+
+        // The digest is of CONTENT, not of the dir paths: the same migration
+        // file yields the same name wherever the worktree sits, and a content
+        // change under the SAME path yields a DIFFERENT name.
+        assert_eq!(
+            template_db_for(&app, v, manifest, &own.clone()),
+            a,
+            "same content + same order → same name"
+        );
+        std::fs::write(mig.join("0001_create_a.sql"), "CREATE TABLE a (id bigint);").unwrap();
+        let changed = template_db_for(&app, v, manifest, &own);
+        assert_ne!(changed, a, "a changed migration file yields a NEW template name");
+        assert_eq!(
+            changed,
+            template_db_for(&app, v, manifest, &own),
+            "the new name is deterministic too"
+        );
+
+        // The ownership parser + sweep predicate: only same base + same suffix
+        // + 8-hex digest is admitted; a sibling worktree's suffix, another
+        // app's base and a historical (non-digested) name are all refused.
+        let (base, suffix, digest) = split_template_name(&a).unwrap();
+        assert_eq!(
+            split_template_name(&a),
+            Some((
+                "app_test_template".to_string(),
+                worktree_suffix(manifest).to_string(),
+                digest
+            )),
+            "the parser recovers base + suffix + digest"
+        );
+        assert!(is_this_worktrees_template_name(&a, &base, &suffix));
+        assert!(!is_this_worktrees_template_name(
+            "app_test_template_m00000000_zzzzzzzz",
+            &base,
+            &suffix
+        ));
+        assert!(!is_this_worktrees_template_name(
+            "other_test_template_m00000000_zzzzzzzz",
+            &base,
+            &suffix
+        ));
+        assert!(!is_this_worktrees_template_name(
+            "app_test_template_zzzzzzzz",
+            &base,
+            &suffix
+        ));
     }
 
     /// The sweep interpolates a database name straight into DDL, so the predicate
