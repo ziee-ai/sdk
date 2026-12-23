@@ -548,15 +548,20 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
   // Custom selected display: a per-option selectedLabel or a labelRender means the trigger
   // must show something other than the row text → render controlled SelectValue children.
   const selectedOpt = current ? optionByValue.get(current) : undefined
+  // An option whose value is '' ("All statuses") is a real choice: while it is current, and the
+  // caller gave no placeholder to show instead, the trigger reads its label. It used to read
+  // NOTHING — a filter that looks like an empty box.
+  const emptyOpt = current === '' && placeholder == null ? optionByValue.get('') : undefined
+  const shownOpt = selectedOpt ?? emptyOpt
   // base-ui's SelectValue renders the raw VALUE when given no children, so a plain
   // option would show its value ("light") instead of its label ("Light"). Always
   // drive the trigger from the option's label (or an explicit override).
   const customDisplay =
     labelRender != null
       ? labelRender(selectedOpt)
-      : selectedOpt?.selectedLabel != null
-        ? selectedOpt.selectedLabel
-        : selectedOpt?.label
+      : shownOpt?.selectedLabel != null
+        ? shownOpt.selectedLabel
+        : shownOpt?.label
   const showClear = allowClear && current !== '' && !locked
 
   // Which arm. `'auto'` counts the options the caller actually passed (a prepended out-of-set
