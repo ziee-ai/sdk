@@ -700,6 +700,20 @@ const performCall = async <TResponse = unknown>(
     if (!response.ok) {
       let errorMessage = `HTTP error! status: ${response.status}`
       let errorCode: string | undefined
+      let errorDetails: Record<string, unknown> | undefined
+      // The refusal's machine-readable half, the same for every status.
+      const keepRefusal = (body: { error_code?: unknown; details?: unknown }) => {
+        if (typeof body.error_code === 'string' && body.error_code) {
+          errorCode = body.error_code
+        }
+        if (
+          body.details &&
+          typeof body.details === 'object' &&
+          !Array.isArray(body.details)
+        ) {
+          errorDetails = body.details as Record<string, unknown>
+        }
+      }
 
       // Handle 403 Forbidden specifically
       if (response.status === 403) {
@@ -711,6 +725,7 @@ const performCall = async <TResponse = unknown>(
           } else {
             errorMessage = 'Permission denied'
           }
+          keepRefusal(errorResponse)
         } catch {
           // If we can't parse the error response, use default permission denied message
           errorMessage = 'Permission denied'
@@ -728,9 +743,7 @@ const performCall = async <TResponse = unknown>(
           if (errorResponse.error) {
             errorMessage = errorResponse.error
           }
-          if (errorResponse.error_code) {
-            errorCode = errorResponse.error_code
-          }
+          keepRefusal(errorResponse)
         } catch {
           // If we can't parse the error response, use the default message
           // get the reponse text instead
@@ -740,18 +753,22 @@ const performCall = async <TResponse = unknown>(
         }
       }
 
-      // Attach both the HTTP status AND the stable machine-readable
-      // error_code so a caller's `catch` can branch on either without
-      // parsing the message. A plain `Error` has neither field so a
+      // Attach the HTTP status, the stable machine-readable error_code AND
+      // the refusal's `details` (the typed values its localized sentence
+      // names) so a caller's `catch` can use them without parsing the message. A plain `Error` has neither field so a
       // `'status' in e` / `'error_code' in e` check would silently
       // never match without this.
       const error = new Error(errorMessage) as Error & {
         status: number
         error_code?: string
+        details?: Record<string, unknown>
       }
       error.status = response.status
       if (errorCode) {
         error.error_code = errorCode
+      }
+      if (errorDetails) {
+        error.details = errorDetails
       }
       throw error
     }
