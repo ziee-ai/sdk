@@ -93,6 +93,16 @@ macro_rules! declare_repositories {
         static FACTORY: ::std::sync::RwLock<Option<&'static RepositoryFactory>> =
             ::std::sync::RwLock::new(None);
 
+        // Debug and test builds only: the factory THIS thread was given. A test binary runs many
+        // tests at once, each on its own thread with its own database; with one process-wide
+        // factory, a test that calls `init_repositories` moved every other running test onto its
+        // database. A thread that was never given one (a spawned worker) uses the shared factory.
+        #[cfg(debug_assertions)]
+        ::std::thread_local! {
+            static THREAD_FACTORY: ::std::cell::Cell<Option<&'static RepositoryFactory>> =
+                const { ::std::cell::Cell::new(None) };
+        }
+
         /// Initialize (or re-initialize) the global repository factory.
         ///
         /// Overwrites any previously-installed factory. In a non-test build
@@ -111,9 +121,15 @@ macro_rules! declare_repositories {
                 );
             }
             *guard = Some(leaked);
+            #[cfg(debug_assertions)]
+            THREAD_FACTORY.with(|own| own.set(Some(leaked)));
         }
 
         fn get_factory() -> &'static RepositoryFactory {
+            #[cfg(debug_assertions)]
+            if let Some(own) = THREAD_FACTORY.with(|own| own.get()) {
+                return own;
+            }
             FACTORY
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
