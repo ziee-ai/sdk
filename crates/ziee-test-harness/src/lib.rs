@@ -28,42 +28,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
 
-/// Ports handed to a live [`SpawnedServer`] by THIS process (2026-10-18, dental): `portpicker::pick_unused_port` reserves
-/// nothing — it probes, releases, and the server binds seconds later — so two tests on parallel threads could be handed the
-/// SAME port. The second server then failed to bind while its health poll was answered by the FIRST test's server: the test
-/// registered a user over HTTP in the other test's database and its own direct-DB insert hit `user_groups_user_id_fkey`
-/// (seen in ~8 merge gates). A port stays in this set from pick until the server is dropped.
-fn reserved_ports() -> &'static Mutex<HashSet<u16>> {
-    static RESERVED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    RESERVED.get_or_init(|| Mutex::new(HashSet::new()))
+/// A port reserved for one server's lifetime, against every test process on the machine.
+///
+/// `portpicker::pick_unused_port` reserves nothing: it probes, releases, and the server binds seconds later. Two tests could
+/// be handed the SAME port; the second server then failed to bind while its health poll was answered by the first test's
+/// server. A lock file per port closes that window between threads and between processes (two worktrees running their suites
+/// at once). The lock ends with the reservation, or with the process however it dies, so a killed run leaves no port taken.
+struct PortReservation {
+    port: u16,
+    _lock: fs::File,
 }
-
-/// A port reserved for one server's lifetime; released on drop.
-struct PortReservation(u16);
 
 impl PortReservation {
     fn pick() -> Self {
-        Self::pick_with(|| portpicker::pick_unused_port().expect("No free TCP port available for TestServer"))
+        // One directory per user: another user's lock files cannot be opened for writing.
+        let dir = env::temp_dir().join(format!("ziee-test-ports-{}", unsafe { libc::getuid() }));
+        Self::pick_in(&dir, || portpicker::pick_unused_port().expect("No free TCP port available for TestServer"))
     }
 
-    /// `pick` with an injectable picker (the unit test feeds it duplicate ports).
-    fn pick_with(mut next: impl FnMut() -> u16) -> Self {
+    /// `pick` with an injectable lock directory and picker.
+    fn pick_in(dir: &Path, mut next: impl FnMut() -> u16) -> Self {
+        fs::create_dir_all(dir).unwrap_or_else(|e| panic!("TestServer: port lock directory {}: {e}", dir.display()));
         for _ in 0..256 {
-            let p = next();
-            if reserved_ports().lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
-                return PortReservation(p);
+            let port = next();
+            let path = dir.join(port.to_string());
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|e| panic!("TestServer: port lock {}: {e}", path.display()));
+            match lock.try_lock() {
+                Ok(()) => return PortReservation { port, _lock: lock },
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => panic!("TestServer: port lock {}: {e}", path.display()),
             }
         }
         panic!("TestServer: no unreserved free TCP port after 256 picks");
-    }
-}
-
-impl Drop for PortReservation {
-    fn drop(&mut self) {
-        reserved_ports().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 
@@ -829,7 +831,7 @@ impl Drop for SpawnedServer {
 }
 
 /// The harness: an installed [`HarnessApp`] impl + the consumer's `manifest_dir`
-/// + the compile-context [`Variant`]. Construct once per test binary (a
+/// plus the compile-context [`Variant`]. Construct once per test binary (a
 /// `OnceLock` in the consumer's shim) and call [`TestHarness::start`] per test.
 pub struct TestHarness<A: HarnessApp> {
     app: A,
@@ -892,7 +894,7 @@ impl<A: HarnessApp> TestHarness<A> {
         // OS-aware free-port reservation (avoids the "Address already in use"
         // boot-timeout cluster a random pick caused).
         let port_reservation = PortReservation::pick();
-        let server_port = port_reservation.0;
+        let server_port = port_reservation.port;
 
         // Parse DATABASE_URL into connection parts.
         let db_url = admin_database_url();
@@ -1053,15 +1055,40 @@ mod tests {
     /// Two live servers are never handed the same port, and a dropped server's port becomes available again.
     #[test]
     fn port_reservation_never_hands_out_a_held_port() {
+        let dir = tempfile::tempdir().unwrap();
         // A picker that offers 61001 twice before anything else — what `pick_unused_port` can do across threads.
         let mut seq = vec![61001u16, 61001, 61002].into_iter();
-        let a = PortReservation::pick_with(|| seq.next().unwrap());
-        let b = PortReservation::pick_with(|| seq.next().unwrap());
-        assert_eq!(a.0, 61001);
-        assert_eq!(b.0, 61002, "a port already held by a live server must be skipped");
+        let a = PortReservation::pick_in(dir.path(), || seq.next().unwrap());
+        let b = PortReservation::pick_in(dir.path(), || seq.next().unwrap());
+        assert_eq!(a.port, 61001);
+        assert_eq!(b.port, 61002, "a port already held by a live server must be skipped");
         drop(a);
-        let c = PortReservation::pick_with(|| 61001);
-        assert_eq!(c.0, 61001, "a dropped server's port is released");
+        let c = PortReservation::pick_in(dir.path(), || 61001);
+        assert_eq!(c.port, 61001, "a dropped server's port is released");
+    }
+
+    /// A port another test process holds is skipped, and is free again once that process is gone.
+    #[test]
+    fn port_reservation_respects_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = Command::new("flock")
+            .arg(dir.path().join("61001"))
+            .args(["sh", "-c", "echo held; exec cat"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("flock(1)");
+        let mut held = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(other.stdout.as_mut().unwrap()), &mut held).unwrap();
+        assert_eq!(held, "held\n");
+
+        let mut seq = vec![61001u16, 61002].into_iter();
+        let mine = PortReservation::pick_in(dir.path(), || seq.next().unwrap());
+        assert_eq!(mine.port, 61002, "a port another process holds must be skipped");
+
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(PortReservation::pick_in(dir.path(), || 61001).port, 61001, "its port is free once it is gone");
     }
 
     use super::*;
