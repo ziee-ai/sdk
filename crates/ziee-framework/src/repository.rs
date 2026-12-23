@@ -93,14 +93,20 @@ macro_rules! declare_repositories {
         static FACTORY: ::std::sync::RwLock<Option<&'static RepositoryFactory>> =
             ::std::sync::RwLock::new(None);
 
-        // Debug and test builds only: the factory THIS thread was given. A test binary runs many
-        // tests at once, each on its own thread with its own database; with one process-wide
+        // Debug and test builds only: the factory each tokio runtime was given. A test binary runs
+        // many tests at once, each with its own runtime and its own database; with one process-wide
         // factory, a test that calls `init_repositories` moved every other running test onto its
-        // database. A thread that was never given one (a spawned worker) uses the shared factory.
+        // database. Keyed by the runtime, so work a test spawns (tasks on other worker threads,
+        // `spawn_blocking`) reaches that test's database too. A plain thread outside any runtime,
+        // and a runtime that was never given one, use the shared factory above.
         #[cfg(debug_assertions)]
-        ::std::thread_local! {
-            static THREAD_FACTORY: ::std::cell::Cell<Option<&'static RepositoryFactory>> =
-                const { ::std::cell::Cell::new(None) };
+        static RUNTIME_FACTORIES: ::std::sync::RwLock<
+            ::std::collections::BTreeMap<String, &'static RepositoryFactory>,
+        > = ::std::sync::RwLock::new(::std::collections::BTreeMap::new());
+
+        #[cfg(debug_assertions)]
+        fn current_runtime() -> Option<String> {
+            ::tokio::runtime::Handle::try_current().ok().map(|h| h.id().to_string())
         }
 
         /// Initialize (or re-initialize) the global repository factory.
@@ -122,12 +128,19 @@ macro_rules! declare_repositories {
             }
             *guard = Some(leaked);
             #[cfg(debug_assertions)]
-            THREAD_FACTORY.with(|own| own.set(Some(leaked)));
+            if let Some(runtime) = current_runtime() {
+                RUNTIME_FACTORIES
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(runtime, leaked);
+            }
         }
 
         fn get_factory() -> &'static RepositoryFactory {
             #[cfg(debug_assertions)]
-            if let Some(own) = THREAD_FACTORY.with(|own| own.get()) {
+            if let Some(own) = current_runtime().and_then(|runtime| {
+                RUNTIME_FACTORIES.read().unwrap_or_else(|e| e.into_inner()).get(&runtime).copied()
+            }) {
                 return own;
             }
             FACTORY
