@@ -99,6 +99,9 @@ export const Combobox = React.forwardRef<HTMLInputElement, ComboboxProps>(functi
         onBlur={onBlur}
         placeholder={placeholder}
         showClear
+        // The input and its two buttons state their own `disabled`, which wins over the root's: without this a locked
+        // or loading field still takes typing, and its list never opens for what was typed.
+        disabled={locked}
         aria-invalid={invalid || undefined}
         aria-describedby={ariaDescribedby}
         aria-label={ariaLabel}
