@@ -70,6 +70,8 @@ oauth2 = "5.0.0"
 openidconnect = "4.0.1"
 
 [dev-dependencies]
+# `start_paused` clock for the provider time-limit tests.
+tokio = { version = "1.47.1", features = ["test-util"] }
 # `module`-feature test (gap N-3): drive the finished axum router with a
 # `oneshot` request to prove the whole-app resolver extension reaches a non-auth
 # gated route (401, not the 500 a missing resolver would yield). Versions pinned

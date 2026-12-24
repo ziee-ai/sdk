@@ -7,6 +7,7 @@ pub mod apple;
 pub mod events;
 pub mod health;
 pub mod ldap;
+mod limits;
 pub mod local;
 pub mod models;
 pub mod oauth2;

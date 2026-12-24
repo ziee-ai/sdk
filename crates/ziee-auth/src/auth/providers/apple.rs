@@ -29,6 +29,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::auth::AuthRepository;
+use super::limits::{call_failure, provider_client};
 use super::{AuthError, AuthProvider, AuthProviderTrait, AuthResult, OAuthResult, OAuthSession, UserAttributes};
 
 const DEFAULT_APPLE_BASE_URL: &str = "https://appleid.apple.com";
@@ -254,17 +255,8 @@ impl AppleProvider {
         // DEV_LOCAL only in debug builds (the wiremock-based tests
         // bind loopback); in release we use PUBLIC_HTTP_OR_HTTPS
         // (loopback blocked).
-        let policy = if cfg!(debug_assertions) {
-            ziee_framework::url_validator::OutboundUrlPolicy::DEV_LOCAL
-        } else {
-            ziee_framework::url_validator::OutboundUrlPolicy::PUBLIC_HTTP_OR_HTTPS
-        };
-        let http = ziee_framework::url_validator::build_validated_client(policy)
-            .or_else(|_| {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-            })
+        // It also carries the time limits every provider call has.
+        let http = provider_client()
             .map_err(|e| {
                 AuthError::ConfigurationError(format!("Failed to create HTTP client: {}", e))
             })?;
@@ -306,7 +298,7 @@ impl AppleProvider {
 
     async fn fetch_jwks(&self) -> Result<Vec<AppleJwk>, AuthError> {
         let resp = self.http.get(&self.jwks_url()).send().await.map_err(|e| {
-            AuthError::ConnectionFailed(format!("Failed to fetch Apple JWKS: {}", e))
+            AuthError::ConnectionFailed(format!("Failed to fetch Apple JWKS: {}", call_failure(&e)))
         })?;
         if !resp.status().is_success() {
             return Err(AuthError::ConnectionFailed(format!(
@@ -315,7 +307,7 @@ impl AppleProvider {
             )));
         }
         let jwks: AppleJwks = resp.json().await.map_err(|e| {
-            AuthError::InternalError(format!("Failed to parse Apple JWKS: {}", e))
+            AuthError::InternalError(format!("Failed to parse Apple JWKS: {}", call_failure(&e)))
         })?;
         // SECURITY: enforce kty=RSA + alg=RS256 (Apple is documented
         // to use RSA / RS256 only). Without this, a malicious JWKS
@@ -566,7 +558,7 @@ impl AuthProviderTrait for AppleProvider {
             .send()
             .await
             .map_err(|e| {
-                AuthError::ConnectionFailed(format!("Apple token request failed: {}", e))
+                AuthError::ConnectionFailed(format!("Apple token request failed: {}", call_failure(&e)))
             })?;
 
         if !resp.status().is_success() {
@@ -692,12 +684,14 @@ impl AuthProviderTrait for AppleProvider {
             Err(e) => {
                 return Err(AuthError::ConnectionFailed(format!(
                     "Apple token endpoint unreachable: {}",
-                    e
+                    call_failure(&e)
                 )));
             }
         };
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = resp.text().await.map_err(|e| {
+            AuthError::ConnectionFailed(format!("Apple token endpoint unreachable: {}", call_failure(&e)))
+        })?;
         let parsed: serde_json::Value =
             serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
         let error_code = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");

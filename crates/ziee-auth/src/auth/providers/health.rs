@@ -18,6 +18,7 @@ use ziee_core::AppError;
 use crate::auth::context::AuthEventSink;
 
 use super::events::AuthProviderEvent;
+use super::limits::{PROBE_LIMIT, no_answer};
 use super::models::AuthProvider;
 use super::repository as provider_repo;
 use super::{AuthError, create_provider};
@@ -42,7 +43,8 @@ impl ProbeResult {
 
 /// Build the provider in-memory (force-enabled so the factory doesn't
 /// reject a row the admin is testing before flipping the switch),
-/// then call `test_connection`. Never persists anything.
+/// then call `test_connection`, for at most `PROBE_LIMIT`. Never persists
+/// anything.
 ///
 /// This is the single probe site for the manual Test endpoint and for
 /// the enable-transition enforcement below — a regression in one is a
@@ -63,9 +65,10 @@ pub async fn probe_provider(provider: &AuthProvider, pool: &PgPool) -> ProbeResu
             return ProbeResult::fail(format!("{}", e));
         }
     };
-    match built.test_connection().await {
-        Ok(msg) => ProbeResult::ok(msg),
-        Err(e) => ProbeResult::fail(format!("{}", e)),
+    match tokio::time::timeout(PROBE_LIMIT, built.test_connection()).await {
+        Ok(Ok(msg)) => ProbeResult::ok(msg),
+        Ok(Err(e)) => ProbeResult::fail(format!("{}", e)),
+        Err(_) => ProbeResult::fail(AuthError::ConnectionFailed(no_answer(PROBE_LIMIT)).to_string()),
     }
 }
 
@@ -210,4 +213,77 @@ pub async fn record_test_outcome(
         return Ok(Some(result.message.clone()));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::limits::silent;
+    use super::*;
+    use std::time::Duration;
+
+    fn provider(kind: &str, config: serde_json::Value) -> AuthProvider {
+        AuthProvider {
+            id: Uuid::nil(),
+            name: "silent".to_string(),
+            provider_type: kind.to_string(),
+            enabled: false,
+            config,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            last_test_at: None,
+            last_test_ok: None,
+            last_test_message: None,
+        }
+    }
+
+    /// The clock is paused: tokio jumps to the next deadline whenever nothing
+    /// else can run, so the real limits are measured without being waited for.
+    async fn probe_silent(kind: &str, config: impl Fn(&str) -> serde_json::Value) -> String {
+        let (addr, server) = silent::server().await;
+        let row = provider(kind, config(&addr.to_string()));
+        let pool = PgPool::connect_lazy("postgres://unused.invalid/none").expect("lazy pool");
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(120), probe_provider(&row, &pool))
+            .await
+            .expect("the probe never ended");
+        assert!(started.elapsed() <= PROBE_LIMIT + Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(!result.ok, "a silent provider is a failed probe");
+        server.abort();
+        result.message
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_oidc_issuer_ends_the_probe_with_a_plain_reason() {
+        let message = probe_silent("oidc", |addr| {
+            serde_json::json!({ "client_id": "c", "client_secret": "s", "issuer_url": format!("http://{addr}/oidc") })
+        })
+        .await;
+        assert!(message.contains("OIDC discovery failed") && message.contains("did not answer within"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_token_endpoint_ends_the_probe_with_a_plain_reason() {
+        let message = probe_silent("oauth2", |addr| {
+            serde_json::json!({
+                "client_id": "c", "client_secret": "s",
+                "authorization_url": format!("http://{addr}/authorize"),
+                "token_url": format!("http://{addr}/token"),
+            })
+        })
+        .await;
+        assert!(message.contains("token endpoint unreachable") && message.contains("did not answer within"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_directory_ends_the_probe_and_is_not_called_a_wrong_password() {
+        let message = probe_silent("ldap", |addr| {
+            serde_json::json!({
+                "url": format!("ldap://{addr}"), "base_dn": "dc=x", "search_filter": "(uid={username})",
+                "admin_bind_dn": "cn=admin", "admin_password": "p",
+                "attribute_mapping": { "username": "uid", "email": "mail" },
+            })
+        })
+        .await;
+        assert!(message.starts_with("Connection failed") && message.contains("did not answer within"), "{message}");
+    }
 }

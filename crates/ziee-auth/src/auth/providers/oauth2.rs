@@ -21,6 +21,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::AuthRepository;
+use super::limits::{CONNECT_LIMIT, REQUEST_LIMIT, call_failure, check_url, provider_client};
 use super::{
     AuthError, AuthProvider, AuthProviderTrait, AuthResult, OAuthResult, OAuthSession,
     UserAttributes,
@@ -36,48 +37,29 @@ use super::{
 ///
 /// DEV_LOCAL in debug builds so the testcontainer mock at 127.0.0.1
 /// works; PUBLIC_HTTP_OR_HTTPS in release (loopback blocked).
-fn validate_issuer_url(url: &str) -> Result<(), AuthError> {
-    let policy = if cfg!(debug_assertions) {
-        ziee_framework::url_validator::OutboundUrlPolicy::DEV_LOCAL
-    } else {
-        ziee_framework::url_validator::OutboundUrlPolicy::PUBLIC_HTTP_OR_HTTPS
-    };
-    ziee_framework::url_validator::validate_outbound_url(url, &policy)
-        .map(|_| ())
-        .map_err(|e| {
-            AuthError::ConfigurationError(format!(
-                "issuer_url failed safety check: {}",
-                e
-            ))
-        })
+async fn validate_issuer_url(url: &str) -> Result<(), AuthError> {
+    check_url("issuer_url", url).await
 }
 
 /// Create an HTTP client for OAuth2/OIDC requests.
 ///
-/// SECURITY: this routes through `build_validated_client` so every
-/// outbound URL — issuer discovery, token exchange, userinfo, JWKS
-/// fetch — is checked against the IP allowlist (no RFC 1918, no
-/// link-local) AT REQUEST TIME, *including* redirect targets.
-/// Policy is DEV_LOCAL in debug builds (loopback allowed — the
-/// testcontainer mock binds 127.0.0.1) and PUBLIC_HTTP_OR_HTTPS in
-/// release (loopback blocked). Matches `validate_issuer_url` so the
-/// pre-flight check and the actual request use the same policy.
+/// SECURITY: `provider_client` is the SSRF-guarded client: every outbound URL —
+/// issuer discovery, token exchange, userinfo, JWKS fetch — is checked against
+/// the IP allowlist (no RFC 1918, no link-local) AT REQUEST TIME, *including*
+/// redirect targets, under the same policy as `validate_issuer_url`. It also
+/// carries the time limits of `limits.rs`.
 ///
-/// Falls back to the redirect-disabled bare client only if
-/// `build_validated_client` somehow fails (TLS config error).
+/// Falls back to a redirect-disabled client with the same limits only if the
+/// guarded one somehow fails to build (TLS config error).
 fn create_http_client() -> reqwest::Client {
-    let policy = if cfg!(debug_assertions) {
-        ziee_framework::url_validator::OutboundUrlPolicy::DEV_LOCAL
-    } else {
-        ziee_framework::url_validator::OutboundUrlPolicy::PUBLIC_HTTP_OR_HTTPS
-    };
-    ziee_framework::url_validator::build_validated_client(policy)
-        .unwrap_or_else(|_| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("Failed to create HTTP client")
-        })
+    provider_client().unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_LIMIT)
+            .timeout(REQUEST_LIMIT)
+            .build()
+            .expect("Failed to create HTTP client")
+    })
 }
 
 /// Process-wide cached OAuth2 HTTP client. `reqwest::Client` holds an internal
@@ -241,10 +223,13 @@ async fn probe_oidc_credentials(
     ];
     let resp = match client.post(token_url).form(&body).send().await {
         Ok(r) => r,
-        Err(e) => return ProbeResult::NetworkError(e.to_string()),
+        Err(e) => return ProbeResult::NetworkError(call_failure(&e)),
     };
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = match resp.text().await {
+        Ok(text) => text,
+        Err(e) => return ProbeResult::NetworkError(call_failure(&e)),
+    };
     let parsed: serde_json::Value = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
     let error_code = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
     let error_desc = parsed
@@ -387,18 +372,7 @@ impl OAuth2Provider {
         //   2) validate_outbound_url on the URL itself catches an admin
         //      who configures `userinfo_url=http://internal-vault:8200`
         //      at provider-create time.
-        let policy = if cfg!(debug_assertions) {
-            ziee_framework::url_validator::OutboundUrlPolicy::DEV_LOCAL
-        } else {
-            ziee_framework::url_validator::OutboundUrlPolicy::PUBLIC_HTTP_OR_HTTPS
-        };
-        ziee_framework::url_validator::validate_outbound_url(userinfo_url, &policy)
-            .map_err(|e| {
-                AuthError::ConfigurationError(format!(
-                    "userinfo_url failed safety check: {}",
-                    e
-                ))
-            })?;
+        check_url("userinfo_url", userinfo_url).await?;
         let client = http_client();
         let response = client
             .get(userinfo_url)
@@ -406,7 +380,7 @@ impl OAuth2Provider {
             .send()
             .await
             .map_err(|e| {
-                AuthError::ConnectionFailed(format!("Failed to fetch user info: {}", e))
+                AuthError::ConnectionFailed(format!("Failed to fetch user info: {}", call_failure(&e)))
             })?;
 
         if !response.status().is_success() {
@@ -534,7 +508,7 @@ impl AuthProviderTrait for OAuth2Provider {
             // SSRF: validate the issuer URL BEFORE handing it to
             // discover_async (closes the gap where build_validated_client
             // only checks redirects, not the initial GET).
-            validate_issuer_url(issuer_url)?;
+            validate_issuer_url(issuer_url).await?;
             let issuer = IssuerUrl::new(issuer_url.clone())
                 .map_err(|e| AuthError::ConfigurationError(format!("Invalid issuer URL: {}", e)))?;
 
@@ -543,7 +517,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 .map_err(|e| {
                     AuthError::ConfigurationError(format!(
                         "Failed to discover OIDC metadata: {}",
-                        e
+                        call_failure(&e)
                     ))
                 })?;
 
@@ -673,7 +647,7 @@ impl AuthProviderTrait for OAuth2Provider {
         // Exchange code for token
         let (_access_token, user_info) = if let Some(issuer_url) = &self.config.issuer_url {
             // OIDC flow - create client inline to avoid type parameter issues
-            validate_issuer_url(issuer_url)?;
+            validate_issuer_url(issuer_url).await?;
             let issuer = IssuerUrl::new(issuer_url.clone())
                 .map_err(|e| AuthError::ConfigurationError(format!("Invalid issuer URL: {}", e)))?;
 
@@ -682,7 +656,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 .map_err(|e| {
                     AuthError::ConfigurationError(format!(
                         "Failed to discover OIDC metadata: {}",
-                        e
+                        call_failure(&e)
                     ))
                 })?;
 
@@ -715,7 +689,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 .request_async(&async_http_client)
                 .await
                 .map_err(|e| {
-                    AuthError::InvalidCredentials(format!("Token exchange failed: {}", e))
+                    AuthError::InvalidCredentials(format!("Token exchange failed: {}", call_failure(&e)))
                 })?;
 
             let id_token = token_response
@@ -803,7 +777,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 // (issuer_url itself was checked at config time, but
                 // an attacker-controlled tid could in theory redirect
                 // through different DNS).
-                validate_issuer_url(&substituted)?;
+                validate_issuer_url(&substituted).await?;
                 let sub_issuer = IssuerUrl::new(substituted).map_err(|e| {
                     AuthError::ConfigurationError(format!(
                         "Invalid substituted issuer URL: {}",
@@ -816,7 +790,7 @@ impl AuthProviderTrait for OAuth2Provider {
                         .map_err(|e| {
                             AuthError::ConfigurationError(format!(
                                 "Failed to discover OIDC metadata for substituted issuer: {}",
-                                e
+                                call_failure(&e)
                             ))
                         })?;
                 let sub_client_id = ClientId::new(self.config.client_id.clone());
@@ -899,7 +873,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 .request_async(&oauth2_http_client)
                 .await
                 .map_err(|e| {
-                    AuthError::InvalidCredentials(format!("Token exchange failed: {}", e))
+                    AuthError::InvalidCredentials(format!("Token exchange failed: {}", call_failure(&e)))
                 })?;
 
             let access_token = token_response.access_token().secret().clone();
@@ -969,7 +943,7 @@ impl AuthProviderTrait for OAuth2Provider {
                 // qualified issuer. Substitute with a benign placeholder
                 // (matches `common` itself, which is what's reachable).
                 let probe_issuer_url = issuer_url.replace("{tenantid}", "common");
-                validate_issuer_url(&probe_issuer_url)?;
+                validate_issuer_url(&probe_issuer_url).await?;
                 let issuer = IssuerUrl::new(probe_issuer_url.clone()).map_err(|e| {
                     AuthError::ConfigurationError(format!("Invalid issuer URL: {}", e))
                 })?;
@@ -979,7 +953,7 @@ impl AuthProviderTrait for OAuth2Provider {
                         .map_err(|e| {
                             AuthError::ConnectionFailed(format!(
                                 "OIDC discovery failed for {}: {}",
-                                probe_issuer_url, e
+                                probe_issuer_url, call_failure(&e)
                             ))
                         })?;
                 messages.push("OIDC discovery succeeded".to_string());

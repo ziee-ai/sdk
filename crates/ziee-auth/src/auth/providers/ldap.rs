@@ -1,10 +1,11 @@
 // Auth provider infrastructure - part of future auth system
 
 use async_trait::async_trait;
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
+use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use super::limits::{CONNECT_LIMIT, REQUEST_LIMIT, no_answer};
 use super::{AuthError, AuthProvider, AuthProviderTrait, AuthResult, UserAttributes};
 
 /// Escape a string for safe inclusion in an LDAP search filter, per
@@ -123,6 +124,23 @@ mod tests {
     }
 }
 
+fn timed_out(error: &LdapError) -> bool {
+    matches!(error, LdapError::Timeout { .. })
+}
+
+fn ldap_failure(error: &LdapError) -> String {
+    if timed_out(error) { no_answer(CONNECT_LIMIT) } else { error.to_string() }
+}
+
+/// A failed bind or search. Silence is a connection failure, never wrong
+/// credentials or a wrong setting.
+fn operation_failure(error: LdapError, what: &str, kind: fn(String) -> AuthError) -> AuthError {
+    if timed_out(&error) {
+        return AuthError::ConnectionFailed(no_answer(REQUEST_LIMIT));
+    }
+    kind(format!("{what}: {error}"))
+}
+
 /// LDAP provider configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LdapConfig {
@@ -184,6 +202,12 @@ impl LdapAuthProvider {
         })
     }
 
+    /// One connection attempt, for at most [`CONNECT_LIMIT`].
+    async fn connect(&self) -> Result<(LdapConnAsync, Ldap), LdapError> {
+        let settings = LdapConnSettings::new().set_conn_timeout(CONNECT_LIMIT);
+        LdapConnAsync::with_settings(settings, &self.config.url).await
+    }
+
     /// Establish an LDAP connection, retrying ONLY the connection step on
     /// transient network failures with exponential backoff. Bind/search are
     /// deliberately NOT retried here — those failures are auth/config errors
@@ -193,8 +217,13 @@ impl LdapAuthProvider {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match LdapConnAsync::new(&self.config.url).await {
+            match self.connect().await {
                 Ok(pair) => return Ok(pair),
+                // A server that stayed silent for the whole limit gets no
+                // second wait; only a quick failure is worth a retry.
+                Err(e) if timed_out(&e) => {
+                    return Err(AuthError::ConnectionFailed(ldap_failure(&e)));
+                }
                 Err(e) if attempt < MAX_ATTEMPTS => {
                     let delay =
                         std::time::Duration::from_millis(300 * 2u64.pow(attempt - 1));
@@ -223,9 +252,10 @@ impl LdapAuthProvider {
         if let (Some(admin_dn), Some(admin_pw)) =
             (&self.config.admin_bind_dn, &self.config.admin_password)
         {
-            ldap.simple_bind(admin_dn, admin_pw)
+            ldap.with_timeout(REQUEST_LIMIT)
+                .simple_bind(admin_dn, admin_pw)
                 .await
-                .map_err(|e| AuthError::ConfigurationError(format!("Admin bind failed: {}", e)))?;
+                .map_err(|e| operation_failure(e, "Admin bind failed", AuthError::ConfigurationError))?;
         }
 
         // Search for user. RFC 4515 escape on the username so an
@@ -235,9 +265,10 @@ impl LdapAuthProvider {
             .search_filter
             .replace("{username}", &escape_ldap_filter(username));
         let (rs, _res) = ldap
+            .with_timeout(REQUEST_LIMIT)
             .search(&self.config.base_dn, Scope::Subtree, &filter, vec!["*"])
             .await
-            .map_err(|e| AuthError::InternalError(format!("LDAP search failed: {}", e)))?
+            .map_err(|e| operation_failure(e, "LDAP search failed", AuthError::InternalError))?
             .success()
             .map_err(|e| AuthError::InternalError(format!("LDAP search error: {}", e)))?;
 
@@ -280,9 +311,10 @@ impl AuthProviderTrait for LdapAuthProvider {
         ldap3::drive!(conn);
 
         // Attempt bind with user credentials
-        ldap.simple_bind(&bind_dn, password)
+        ldap.with_timeout(REQUEST_LIMIT)
+            .simple_bind(&bind_dn, password)
             .await
-            .map_err(|e| AuthError::InvalidCredentials(format!("LDAP bind failed: {}", e)))?;
+            .map_err(|e| operation_failure(e, "LDAP bind failed", AuthError::InvalidCredentials))?;
 
         // If bind succeeded, search for user attributes
         let user_entry = self.search_user(username).await?.ok_or_else(|| {
@@ -358,8 +390,8 @@ impl AuthProviderTrait for LdapAuthProvider {
 
     async fn test_connection(&self) -> Result<String, AuthError> {
         // Test connection by attempting to connect and bind (if admin credentials provided)
-        let (conn, mut ldap) = LdapConnAsync::new(&self.config.url).await.map_err(|e| {
-            AuthError::ConnectionFailed(format!("Failed to connect to LDAP: {}", e))
+        let (conn, mut ldap) = self.connect().await.map_err(|e| {
+            AuthError::ConnectionFailed(format!("Failed to connect to LDAP: {}", ldap_failure(&e)))
         })?;
 
         ldap3::drive!(conn);
@@ -368,9 +400,10 @@ impl AuthProviderTrait for LdapAuthProvider {
         if let (Some(admin_dn), Some(admin_pw)) =
             (&self.config.admin_bind_dn, &self.config.admin_password)
         {
-            ldap.simple_bind(admin_dn, admin_pw)
+            ldap.with_timeout(REQUEST_LIMIT)
+                .simple_bind(admin_dn, admin_pw)
                 .await
-                .map_err(|e| AuthError::ConfigurationError(format!("Test bind failed: {}", e)))?;
+                .map_err(|e| operation_failure(e, "Test bind failed", AuthError::ConfigurationError))?;
             msg.push_str("; admin bind succeeded");
         }
 

@@ -29,9 +29,60 @@
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use thiserror::Error;
 use url::Url;
+
+/// The longest one name lookup may take. The system resolver has no limit of
+/// its own to pass (`getaddrinfo`), and with the network down it keeps retrying
+/// for 10-30 s. Long enough for the resolver's own second try after one lost
+/// packet (5 s with the default `resolv.conf`).
+pub const NAME_LOOKUP_LIMIT: Duration = Duration::from_secs(6);
+
+/// The system name lookup, never longer than [`NAME_LOOKUP_LIMIT`]. Blocks the
+/// calling thread: async callers go through `spawn_blocking`.
+///
+/// `.invalid` is reserved never to exist, and RFC 6761 section 6.4 asks lookups
+/// to say so at once instead of asking a name server (the system's does ask).
+fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let last_label = host.trim_end_matches('.').rsplit('.').next();
+    if last_label.is_some_and(|label| label.eq_ignore_ascii_case("invalid")) {
+        return Err(std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        ));
+    }
+    let host = host.to_string();
+    within(NAME_LOOKUP_LIMIT, move || {
+        (host.as_str(), port).to_socket_addrs().map(Iterator::collect)
+    })
+}
+
+/// Run a blocking lookup on its own thread and stop WAITING for it after
+/// `limit` (`getaddrinfo` cannot be cancelled; the thread ends when the
+/// resolver gives up).
+fn within<F>(limit: Duration, lookup: F) -> std::io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("name-lookup".to_string())
+        .spawn(move || {
+            // The receiver is gone when the limit passed: nobody wants the answer.
+            let _ = tx.send(lookup());
+        })?;
+    match rx.recv_timeout(limit) {
+        Ok(answer) => answer,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer from the name server within {} seconds", limit.as_secs_f32()),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("the name lookup stopped unexpectedly"))
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum OutboundUrlError {
@@ -126,6 +177,8 @@ impl OutboundUrlPolicy {
 /// Resolves DNS once and rejects any IP that violates policy. Returns the
 /// parsed [`Url`] so callers can construct a request without re-parsing.
 ///
+/// Blocks for the name lookup, up to [`NAME_LOOKUP_LIMIT`].
+///
 /// **Race-condition caveat:** DNS rebinding is partially mitigated by the
 /// fact that the calling [`build_validated_client`] resolves through the
 /// system resolver again at request time. For total protection a caller
@@ -173,8 +226,7 @@ pub fn validate_outbound_url(
     // intentionally strict — a hostname that resolves to both a public
     // IP and a private IP (split-horizon DNS) gets rejected.
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = (host_for_parse, port)
-        .to_socket_addrs()
+    let addrs = lookup_host(host_for_parse, port)
         .map_err(|e| OutboundUrlError::DnsFailed {
             host: host.to_string(),
             source: e,
@@ -316,8 +368,9 @@ fn redirect_blocked_reason(
         return is_blocked_ip(&ip, policy).then(|| format!("redirect to blocked address {ip}"));
     }
     // Hostname: resolve and reject if ANY resolved IP is blocked.
-    match (host_for_parse, port).to_socket_addrs() {
+    match lookup_host(host_for_parse, port) {
         Ok(addrs) => addrs
+            .into_iter()
             .map(|sock| sock.ip())
             .find(|ip| is_blocked_ip(ip, policy))
             .map(|ip| format!("redirect to blocked address {ip}")),
@@ -346,9 +399,7 @@ impl Resolve for GuardingResolver {
             // Blocking system resolution, off the async runtime. Port 0 — the
             // connector overrides it with the request's real port.
             let resolved: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-                (host_for_resolve.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(|it| it.collect::<Vec<_>>())
+                lookup_host(&host_for_resolve, 0)
             })
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
@@ -369,6 +420,38 @@ impl Resolve for GuardingResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_server_that_never_answers_is_not_waited_for() {
+        let (_hold, never) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let err = within(Duration::from_millis(100), move || {
+            let _ = never.recv_timeout(Duration::from_secs(5));
+            Ok(Vec::new())
+        })
+        .expect_err("a silent resolver must end as an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_reserved_invalid_name_never_reaches_a_name_server() {
+        for host in ["nonexistent.invalid", "x.INVALID."] {
+            let err = lookup_host(host, 443).expect_err("reserved name");
+            assert_eq!(
+                err.to_string(),
+                "failed to lookup address information: Name or service not known"
+            );
+        }
+        assert!(lookup_host("127.0.0.1", 443).is_ok());
+    }
+
+    #[test]
+    fn a_name_lookup_that_answers_is_passed_on() {
+        let found = lookup_host("localhost", 80).expect("localhost resolves without a network");
+        assert!(found.iter().all(|a| a.ip().is_loopback() && a.port() == 80), "{found:?}");
+        assert!(!found.is_empty());
+    }
 
     /// Closes 01-auth F-18, 04-chat F-07, 06-llm-provider F-03,
     /// 07-llm-model F-01, 09-llm-repository F-01, 11-hub F-01 (and others
