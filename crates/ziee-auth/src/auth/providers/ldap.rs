@@ -242,6 +242,24 @@ impl LdapAuthProvider {
         }
     }
 
+    /// Bind, and refuse every answer but success. ldap3 returns `Ok` for any
+    /// answer the server gives, "wrong password" (code 49) included: only
+    /// `success()` reads the code. Every bind goes through here.
+    async fn bind(
+        ldap: &mut Ldap,
+        dn: &str,
+        password: &str,
+        what: &str,
+        kind: fn(String) -> AuthError,
+    ) -> Result<(), AuthError> {
+        ldap.with_timeout(REQUEST_LIMIT)
+            .simple_bind(dn, password)
+            .await
+            .and_then(|answer| answer.success())
+            .map(|_| ())
+            .map_err(|e| operation_failure(e, what, kind))
+    }
+
     async fn search_user(&self, username: &str) -> Result<Option<SearchEntry>, AuthError> {
         // Connect to LDAP (with transient-failure retry)
         let (conn, mut ldap) = self.connect_with_retry().await?;
@@ -252,10 +270,8 @@ impl LdapAuthProvider {
         if let (Some(admin_dn), Some(admin_pw)) =
             (&self.config.admin_bind_dn, &self.config.admin_password)
         {
-            ldap.with_timeout(REQUEST_LIMIT)
-                .simple_bind(admin_dn, admin_pw)
-                .await
-                .map_err(|e| operation_failure(e, "Admin bind failed", AuthError::ConfigurationError))?;
+            Self::bind(&mut ldap, admin_dn, admin_pw, "Admin bind failed", AuthError::ConfigurationError)
+                .await?;
         }
 
         // Search for user. RFC 4515 escape on the username so an
@@ -290,6 +306,14 @@ impl AuthProviderTrait for LdapAuthProvider {
     }
 
     async fn authenticate(&self, username: &str, password: &str) -> Result<AuthResult, AuthError> {
+        // A bind with a name and an empty password is an "unauthenticated
+        // bind" (RFC 4513 section 5.1.2): many servers answer success to it.
+        if password.is_empty() || username.trim().is_empty() {
+            return Err(AuthError::InvalidCredentials(
+                "a username and a password are required".to_string(),
+            ));
+        }
+
         // Determine bind DN
         let bind_dn = if let Some(template) = &self.config.bind_dn_template {
             // Direct bind with template. RFC 4514 escape on the username
@@ -311,10 +335,8 @@ impl AuthProviderTrait for LdapAuthProvider {
         ldap3::drive!(conn);
 
         // Attempt bind with user credentials
-        ldap.with_timeout(REQUEST_LIMIT)
-            .simple_bind(&bind_dn, password)
-            .await
-            .map_err(|e| operation_failure(e, "LDAP bind failed", AuthError::InvalidCredentials))?;
+        Self::bind(&mut ldap, &bind_dn, password, "LDAP bind failed", AuthError::InvalidCredentials)
+            .await?;
 
         // If bind succeeded, search for user attributes
         let user_entry = self.search_user(username).await?.ok_or_else(|| {
@@ -400,10 +422,8 @@ impl AuthProviderTrait for LdapAuthProvider {
         if let (Some(admin_dn), Some(admin_pw)) =
             (&self.config.admin_bind_dn, &self.config.admin_password)
         {
-            ldap.with_timeout(REQUEST_LIMIT)
-                .simple_bind(admin_dn, admin_pw)
-                .await
-                .map_err(|e| operation_failure(e, "Test bind failed", AuthError::ConfigurationError))?;
+            Self::bind(&mut ldap, admin_dn, admin_pw, "Test bind failed", AuthError::ConfigurationError)
+                .await?;
             msg.push_str("; admin bind succeeded");
         }
 
@@ -413,5 +433,82 @@ impl AuthProviderTrait for LdapAuthProvider {
 
     fn get_config(&self) -> &serde_json::Value {
         &self.raw_config
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A directory that answers every bind with `code`; counts connections.
+    async fn directory(code: u8) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ldap://{}", listener.local_addr().expect("addr"));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 512];
+                    // LDAPMessage: 30 len 02 01 <message id> ...
+                    while socket.read(&mut request).await.is_ok_and(|n| n > 4) {
+                        let answer =
+                            [0x30, 0x0c, 0x02, 0x01, request[4], 0x61, 0x07, 0x0a, 0x01, code, 0x04, 0x00, 0x04, 0x00];
+                        if socket.write_all(&answer).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn provider(url: String, admin: bool, template: bool) -> LdapAuthProvider {
+        LdapAuthProvider {
+            name: "directory".to_string(),
+            config: LdapConfig {
+                url,
+                base_dn: "dc=x".to_string(),
+                search_filter: "(uid={username})".to_string(),
+                bind_dn_template: template.then(|| "uid={username},dc=x".to_string()),
+                admin_bind_dn: admin.then(|| "cn=admin,dc=x".to_string()),
+                admin_password: admin.then(|| "service".to_string()),
+                attribute_mapping: LdapAttributeMapping::default(),
+            },
+            raw_config: serde_json::Value::Null,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_the_directory_refuses_is_refused_at_the_bind() {
+        let (url, _) = directory(49).await;
+        let err = provider(url, false, true).authenticate("fry", "wrong").await.expect_err("refused");
+        assert!(matches!(&err, AuthError::InvalidCredentials(m) if m.contains("LDAP bind failed")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_or_username_never_reaches_the_directory() {
+        let (url, seen) = directory(0).await;
+        let provider = provider(url, false, true);
+        for (username, password) in [("fry", ""), ("", "fry"), ("  ", "fry")] {
+            let err = provider.authenticate(username, password).await.expect_err("refused");
+            assert!(matches!(err, AuthError::InvalidCredentials(_)), "{err}");
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_service_account_is_a_provider_error() {
+        let (url, _) = directory(49).await;
+        let provider = provider(url, true, false);
+        let login = provider.authenticate("fry", "fry").await.expect_err("refused");
+        assert!(matches!(&login, AuthError::ConfigurationError(m) if m.contains("Admin bind failed")), "{login}");
+        let test = provider.test_connection().await.expect_err("refused");
+        assert!(matches!(&test, AuthError::ConfigurationError(m) if m.contains("Test bind failed")), "{test}");
     }
 }
