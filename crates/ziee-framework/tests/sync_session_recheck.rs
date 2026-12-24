@@ -19,7 +19,9 @@
 //! - a revoked session's already-open stream closes on the next tick, while a
 //!   second session of the SAME user stays open;
 //! - a session-less (`None`) stream is untouched by a per-session revocation
-//!   and still ends on the prior per-user epoch gate.
+//!   and still ends on the prior per-user epoch gate;
+//! - a stream whose re-checks keep failing (`Transient`) closes after three in
+//!   a row, while one success in between starts the count again.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -176,6 +178,9 @@ static REVOKED_SESSIONS: OnceLock<Mutex<HashSet<Uuid>>> = OnceLock::new();
 static USER_EPOCH: OnceLock<Mutex<std::collections::HashMap<Uuid, i32>>> = OnceLock::new();
 /// Every `(user_id, session_id, token_ver)` the framework handed `recheck`.
 static SEEN: OnceLock<Mutex<Vec<(Uuid, Option<Uuid>, Option<i32>)>>> = OnceLock::new();
+/// Users whose re-checks fail: the n-th one (from 1) is `Transient` unless `n`
+/// is a multiple of the value (0 → every one fails).
+static FAILING: OnceLock<Mutex<std::collections::HashMap<Uuid, usize>>> = OnceLock::new();
 static REG: OnceLock<SyncRegistry<TestPrincipal>> = OnceLock::new();
 
 fn revoke_session(sid: Uuid) {
@@ -188,6 +193,14 @@ fn bump_user_epoch(user: Uuid) {
         .unwrap()
         .entry(user)
         .or_insert(1) += 1;
+}
+fn fail_rechecks(user: Uuid, succeed_every: usize) {
+    FAILING.get_or_init(Default::default).lock().unwrap().insert(user, succeed_every);
+}
+/// Whether the re-check just recorded in `SEEN` for `user` is to fail.
+fn this_recheck_fails(user: Uuid) -> bool {
+    let every = FAILING.get_or_init(Default::default).lock().unwrap().get(&user).copied();
+    every.is_some_and(|k| k == 0 || seen_for(user).len() % k != 0)
 }
 fn seen_for(user: Uuid) -> Vec<(Option<Uuid>, Option<i32>)> {
     SEEN.get_or_init(Default::default)
@@ -227,6 +240,9 @@ impl SyncSurface for SessionSurface {
             .lock()
             .unwrap()
             .push((user_id, session_id, token_ver));
+        if this_recheck_fails(user_id) {
+            return RecheckOutcome::Transient;
+        }
         let revoked = match session_id {
             Some(sid) => REVOKED_SESSIONS
                 .get_or_init(Default::default)
@@ -408,4 +424,32 @@ async fn revoked_sessions_open_stream_closes_and_sibling_session_survives() {
         "the same user's OTHER session keeps its stream"
     );
     drop(b);
+}
+
+// ---- a stream that cannot be re-checked does not stay open -----------------
+
+/// Every re-check fails: the stream closes after exactly three of them.
+#[tokio::test]
+async fn a_stream_closes_after_three_failed_rechecks_in_a_row() {
+    let user = Uuid::new_v4();
+    fail_rechecks(user, 0);
+    let body = open(SessionResolver, user, 1, Some(Uuid::new_v4())).await;
+    assert!(
+        body.ends_within(Duration::from_secs(5)).await,
+        "a stream whose access cannot be re-checked must close"
+    );
+    assert_eq!(seen_for(user).len(), 3, "it closes on the third failure, not before");
+}
+
+/// Two failures, one success, two failures, …: a blip never closes the stream.
+#[tokio::test]
+async fn one_successful_recheck_starts_the_count_again() {
+    let user = Uuid::new_v4();
+    fail_rechecks(user, 3);
+    let body = open(SessionResolver, user, 1, Some(Uuid::new_v4())).await;
+    await_rechecks(user, 12).await;
+    assert!(
+        !body.ends_within(Duration::from_millis(TICK_MS * 4)).await,
+        "failures that are not consecutive keep the stream open"
+    );
 }

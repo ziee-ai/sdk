@@ -50,6 +50,14 @@ use super::registry::{ClientConn, SyncRegistry, SYNC_CHANNEL_CAPACITY};
 /// window (bounded staleness) without a per-event DB hit.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How many re-checks in a row may fail transiently before the stream closes.
+///
+/// A failed re-check says nothing about the account, so an open stream whose
+/// re-checks keep failing would stay open for an account that was deactivated
+/// meanwhile, until the access token expires. Closing it costs a valid client
+/// one reconnect, which goes through the full subscribe gate.
+const MAX_CONSECUTIVE_TRANSIENT_RECHECKS: u32 = 3;
+
 /// Resolve the re-check interval. A debug-only env override
 /// (`SYNC_RECHECK_TICK_MS`, compiled out of release builds via
 /// `cfg!(debug_assertions)` — same testability-seam pattern as
@@ -76,7 +84,8 @@ pub enum RecheckOutcome<P> {
     /// Account deactivated / removed, or lost the baseline subscribe
     /// permission → tear the stream down.
     TearDown,
-    /// Transient (DB) error → keep the stream and retry on the next tick.
+    /// Transient (DB) error → keep the stream and retry on the next tick; after
+    /// [`MAX_CONSECUTIVE_TRANSIENT_RECHECKS`] of them in a row the stream closes.
     Transient,
 }
 
@@ -256,6 +265,7 @@ where
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
+        let mut transient_in_a_row = 0u32;
 
         loop {
             tokio::select! {
@@ -274,13 +284,26 @@ where
                     // perm stops receiving its events).
                     match S::recheck(user_id, session_id, token_ver).await {
                         RecheckOutcome::Refresh(principal) => {
+                            transient_in_a_row = 0;
                             S::registry().refresh(conn_id, principal);
                         }
                         // Account removed/deactivated or baseline lost → tear down.
                         RecheckOutcome::TearDown => break,
                         // Transient DB error → keep the stream; retry next tick
-                        // (don't drop an otherwise-valid connection on a blip).
-                        RecheckOutcome::Transient => {}
+                        // (don't drop an otherwise-valid connection on a blip),
+                        // but never go on unverified: a run of failures ends it.
+                        RecheckOutcome::Transient => {
+                            transient_in_a_row += 1;
+                            if transient_in_a_row >= MAX_CONSECUTIVE_TRANSIENT_RECHECKS {
+                                tracing::warn!(
+                                    %conn_id,
+                                    %user_id,
+                                    failed_rechecks = transient_in_a_row,
+                                    "closing a sync stream: its access could not be re-checked"
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
                 _ = &mut sleep => break,
