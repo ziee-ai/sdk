@@ -641,6 +641,9 @@ function VirtualTable<T>(props: TableProps<T> & { view: TableView<T> }) {
 
   const colStyle = (c: TableColumn<T>): React.CSSProperties => ({
     display: 'flex', width: view.widths[c.key] ?? c.width ?? 160, flexShrink: 0,
+    // Spare room is shared between the columns, so a narrow table leaves no blank strip at its end.
+    // A width the reader dragged stays exactly as dragged.
+    flexGrow: view.widths[c.key] === undefined ? 1 : 0,
   })
 
   return (
@@ -657,7 +660,7 @@ function VirtualTable<T>(props: TableProps<T> & { view: TableView<T> }) {
         fillHeight && 'flex-1 min-h-0',
       )}
     >
-      <table data-testid={testid} className={cn('w-max text-sm', className)} style={{ display: 'grid' }}>
+      <table data-testid={testid} className={cn('w-max min-w-full text-sm', className)} style={{ display: 'grid' }}>
         <thead className="sticky top-0 z-[1] bg-muted/80" style={{ display: 'grid' }}>
           <tr className="border-b border-border" style={{ display: 'flex', width: '100%' }}>
             {cols.map((c) => {
