@@ -1,3 +1,4 @@
+import { pageWord } from '../lib/page-words'
 import * as React from 'react'
 import { ArrowDown, ArrowUp, ChevronsUpDown, Columns3 } from 'lucide-react'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -304,8 +305,8 @@ function TableToolbar<T>({ props, view }: { props: TableProps<T>; view: TableVie
           // usable (never collapses to an unreadable sliver) and max-w-64 caps it
           // on a wide toolbar.
           className="flex-1 min-w-40 max-w-64"
-          aria-label="Filter rows"
-          placeholder={props.filterPlaceholder ?? 'Filter…'}
+          aria-label={pageWord('Filter rows')}
+          placeholder={props.filterPlaceholder ?? pageWord('Filter…')}
           value={view.query}
           onChange={e => view.setQuery(e.target.value)}
           data-testid={`${testid}-search`}
@@ -345,7 +346,7 @@ function TableToolbar<T>({ props, view }: { props: TableProps<T>; view: TableVie
           <Button
             variant="outline"
             icon={<Columns3 />}
-            aria-label="Choose columns"
+            aria-label={pageWord('Choose columns')}
             data-testid={`${testid}-columns-btn`}
           >
             Columns

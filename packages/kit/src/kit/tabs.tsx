@@ -1,3 +1,4 @@
+import { pageWord } from '../lib/page-words'
 import * as React from 'react'
 import { Plus, X } from 'lucide-react'
 import { Tabs as Root, TabsList, TabsTrigger, TabsContent } from '../shadcn/tabs'
@@ -181,7 +182,7 @@ export function Tabs({
       {editable && !hideAdd && (
         <button
           type="button"
-          aria-label={addLabel ?? 'Add tab'}
+          aria-label={addLabel ?? pageWord('Add tab')}
           disabled={s.disabled}
           onClick={add}
           className="ml-1 inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"

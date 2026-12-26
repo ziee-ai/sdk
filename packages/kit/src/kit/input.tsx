@@ -1,3 +1,4 @@
+import { pageWord } from '../lib/page-words'
 import * as React from 'react'
 import { Eye, EyeOff, Loader2, X } from 'lucide-react'
 import { Input as InputBase } from '../shadcn/input'
@@ -34,8 +35,8 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>((allProps, r
   const clearBtn = showClear ? (
     <button
       type="button"
-      aria-label="Clear"
-      className="pointer-events-auto text-muted-foreground hover:text-foreground"
+      aria-label={pageWord('Clear')}
+      className="pointer-events-auto relative text-muted-foreground after:absolute after:-inset-2.5 hover:text-foreground"
       onClick={() => props.onChange?.({ target: { value: '' } } as React.ChangeEvent<HTMLInputElement>)}
     >
       <X className="size-4" aria-hidden />
@@ -159,7 +160,7 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
                     type="button"
                     data-slot="password-reveal"
                     onClick={() => setShow((v) => !v)}
-                    className="pointer-events-auto text-muted-foreground hover:text-foreground"
+                    className="pointer-events-auto relative text-muted-foreground after:absolute after:-inset-2.5 hover:text-foreground"
                     aria-label={show ? hideLabel : showLabel}
                     aria-pressed={show}
                   >

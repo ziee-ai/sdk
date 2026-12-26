@@ -1,3 +1,4 @@
+import { pageWord } from '../lib/page-words'
 import * as React from 'react'
 import { Alert } from './alert'
 import { Button } from './button'
@@ -56,7 +57,7 @@ export function ErrorState({
   description,
   details,
   onRetry,
-  retryLabel = 'Try again',
+  retryLabel = pageWord('Try again'),
   variant = 'inline',
   className,
   'data-testid': testid,

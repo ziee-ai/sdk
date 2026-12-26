@@ -1,3 +1,4 @@
+import { pageWord } from '../lib/page-words'
 import * as React from 'react'
 import { Check, ChevronDownIcon, Loader2, Search, X } from 'lucide-react'
 import {
@@ -210,13 +211,6 @@ function filterRuns(runs: SelectOptionGroup[], query: string): SelectOptionGroup
   return out
 }
 
-// Fallback copy. `showSearch` defaults to `'auto'`, so search can appear for a caller that never
-// passed either string — there has to be SOMETHING here, and an empty popup with no sentence in
-// it is the illegible state this arm exists to avoid. User-facing surfaces pass their own.
-const DEFAULT_SEARCH_PLACEHOLDER = 'Search…'
-const DEFAULT_SEARCH_LABEL = 'Search options'
-const DEFAULT_EMPTY_TEXT = 'No match'
-
 interface SearchableSelectProps {
   options: (SelectOption | SelectOptionGroup)[]
   current: string
@@ -411,9 +405,9 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
                 // user who filters is told what they have landed on rather than left to guess.
                 aria-activedescendant={active !== '' ? optionDomId(active) : undefined}
                 // A placeholder is not an accessible name.
-                aria-label={searchPlaceholder ?? DEFAULT_SEARCH_LABEL}
+                aria-label={searchPlaceholder ?? pageWord('Search options')}
                 data-testid={`${testid}-search`}
-                placeholder={searchPlaceholder ?? DEFAULT_SEARCH_PLACEHOLDER}
+                placeholder={searchPlaceholder ?? pageWord('Search…')}
                 autoComplete="off"
                 spellCheck={false}
                 value={query}
@@ -434,7 +428,7 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
               data-testid={`${testid}-no-match`}
               className="py-6 text-center text-sm text-muted-foreground"
             >
-              {emptyText ?? DEFAULT_EMPTY_TEXT}
+              {emptyText ?? pageWord('No match')}
             </div>
           ) : (
             <div role="listbox" id={listboxId} className="max-h-72 overflow-y-auto p-1">
