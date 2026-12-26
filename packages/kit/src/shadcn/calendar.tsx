@@ -5,10 +5,17 @@ import {
   type DayButton,
   type Locale,
 } from "react-day-picker"
+import { vi } from "react-day-picker/locale/vi"
 
 import { cn } from "../lib/utils"
 import { Button, buttonVariants } from "./button"
 import { ChevronLeftIcon, ChevronRightIcon, ChevronDownIcon } from "lucide-react"
+
+/** The words of the page's own language (`<html lang>`); undefined = the library's English.
+ *  Without it every calendar said "December, Su Mo Tu" on a Vietnamese page. */
+export function pageDateLocale(): Partial<Locale> | undefined {
+  return typeof document !== "undefined" && document.documentElement.lang.startsWith("vi") ? vi : undefined
+}
 
 function Calendar({
   className,
@@ -16,7 +23,7 @@ function Calendar({
   showOutsideDays = true,
   captionLayout = "label",
   buttonVariant = "ghost",
-  locale,
+  locale = pageDateLocale(),
   formatters,
   components,
   ...props

@@ -1,8 +1,8 @@
 import * as React from 'react'
-import { format as formatDate, parseISO, isValid } from 'date-fns'
+import { format as formatDate, parseISO, isValid, type Locale as DateFnsLocale } from 'date-fns'
 import { CalendarIcon } from 'lucide-react'
 import { Popover as Root, PopoverTrigger, PopoverContent } from '../shadcn/popover'
-import { Calendar } from '../shadcn/calendar'
+import { Calendar, pageDateLocale } from '../shadcn/calendar'
 import { Skeleton } from '../shadcn/skeleton'
 import { useSurface } from './surface'
 import { useControllableState } from './use-controllable-state'
@@ -131,7 +131,7 @@ export const DatePicker = React.forwardRef<HTMLButtonElement, DatePickerProps>(f
           )}
         >
           <span className={cn('truncate', !selected && 'text-muted-foreground')}>
-            {selected ? formatDate(selected, format) : placeholder}
+            {selected ? formatDate(selected, format, { locale: pageDateLocale() as DateFnsLocale | undefined }) : placeholder}
           </span>
           <CalendarIcon className="size-4 shrink-0 opacity-50" aria-hidden />
         </button>
