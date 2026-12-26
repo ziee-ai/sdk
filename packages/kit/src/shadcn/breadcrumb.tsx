@@ -49,7 +49,7 @@ function BreadcrumbLink({
     defaultTagName: "a",
     props: mergeProps<"a">(
       {
-        className: cn("transition-colors hover:text-foreground", className),
+        className: cn("relative transition-colors after:absolute after:-inset-x-1 after:-inset-y-2 hover:text-foreground", className),
       },
       props
     ),
