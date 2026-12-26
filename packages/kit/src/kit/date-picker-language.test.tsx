@@ -33,7 +33,7 @@ const openCalendar = async (lang: string) => {
 it('is Vietnamese on a Vietnamese page: the month, the weekdays from Monday, the chosen day', async () => {
   const { heads, text, trigger } = await openCalendar('vi')
   expect(heads.slice(0, 2)).toEqual(['Th 2', 'Th 3'])
-  expect(text).toMatch(/tháng 12/i)
+  expect(text).toContain('Tháng Mười Hai 2026')
   expect(text).not.toContain('December')
   expect(trigger).not.toContain('Dec')
 })
