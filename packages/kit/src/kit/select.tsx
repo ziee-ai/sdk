@@ -673,7 +673,12 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
           on the popup. The WIDTH rule is the popup's own (`optionListPopupWidth`),
           not this call site's. */}
       <SelectContent data-testid={testid ? `${testid}-popup` : undefined} className="p-1">
-        {items}
+        {/* An empty popup is a bare strip: nobody can tell it from a broken one. */}
+        {flatOptions(options).length === 0 ? (
+          <div className="px-2 py-1.5 text-sm text-muted-foreground">{pageWord('Nothing to choose')}</div>
+        ) : (
+          items
+        )}
       </SelectContent>
     </SelectRoot>
   )

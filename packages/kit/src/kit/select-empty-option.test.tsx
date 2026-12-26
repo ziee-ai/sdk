@@ -5,7 +5,7 @@
 // box. Both arms are asserted (plain list and searchable list): they share one derivation.
 
 import { describe, it, expect, beforeAll, afterEach } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import { Select } from './select'
 
 // ── jsdom gaps the kit's base-ui controls probe at mount ─────────────────────────────────
@@ -65,4 +65,18 @@ describe("Select — an option with the empty value", () => {
       expect(shown(<Select data-testid="pick" aria-label="s" value="" onValueChange={() => {}} options={options(n).slice(1)} />)).toBe('')
     })
   }
+})
+
+describe('Select — no option at all', () => {
+  const open = (options: { value: string; label: string }[]) => {
+    render(<Select data-testid="pick" aria-label="s" value="" onValueChange={() => {}} options={options} />)
+    fireEvent.click(document.querySelector('[data-testid="pick"]')!)
+    return document.querySelector('[data-testid="pick-popup"]')?.textContent
+  }
+  it('the opened list says that it is empty', () => {
+    expect(open([])).toBe('Nothing to choose')
+  })
+  it('a list with options says nothing of the kind', () => {
+    expect(open([{ value: 'a', label: 'A' }])).toBe('A')
+  })
 })

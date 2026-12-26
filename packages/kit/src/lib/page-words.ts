@@ -11,6 +11,7 @@ const VI = {
   More: 'Thêm',
   'More pages': 'Các trang khác',
   'No match': 'Không có kết quả phù hợp',
+  'Nothing to choose': 'Chưa có mục nào để chọn',
   'Search…': 'Tìm…',
   'Search options': 'Tìm trong danh sách',
   'Toggle Sidebar': 'Mở hoặc thu gọn thanh bên',
