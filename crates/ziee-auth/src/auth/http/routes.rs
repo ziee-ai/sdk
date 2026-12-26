@@ -33,9 +33,11 @@ use crate::user::{Group, User};
 /// tables that only the desktop binary migrates, so housing them
 /// outside the server crate keeps server-only deployments lean
 /// (no ngrok dep, no orphaned admin-only routes).
+///
+/// Self-registration is NOT here: anybody who reaches the server could create a
+/// user. An app that wants it merges [`self_registration_routes`] beside this one.
 pub fn auth_routes<R: IdentityResolver<User = User, Group = Group>>() -> ApiRouter {
     ApiRouter::new()
-        .api_route("/register", post_with(register, register_docs))
         .api_route("/login", post_with(login, login_docs))
         .api_route("/refresh", post_with(refresh, refresh_docs))
         .api_route("/logout", post_with(logout, logout_docs))
@@ -72,6 +74,12 @@ pub fn auth_routes<R: IdentityResolver<User = User, Group = Group>>() -> ApiRout
             "/oauth/{provider_name}/callback",
             get(oauth_callback).post(oauth_callback_post),
         )
+}
+
+/// Open self-registration (`POST /auth/register`): no session and no invitation is
+/// asked. Opt-in — an app whose people come in by invitation leaves it out.
+pub fn self_registration_routes() -> ApiRouter {
+    ApiRouter::new().api_route("/register", post_with(register, register_docs))
 }
 
 /// Admin auth-provider CRUD. Uses full paths (no nest) to match the

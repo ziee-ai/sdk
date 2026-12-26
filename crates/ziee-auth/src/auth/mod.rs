@@ -46,7 +46,7 @@ pub mod turnkey;
 pub mod module;
 
 #[cfg(feature = "routes")]
-pub use http::{auth_admin_routes, auth_routes};
+pub use http::{auth_admin_routes, auth_routes, self_registration_routes};
 
 #[cfg(feature = "routes")]
 pub use turnkey::{mount_auth, AuthMountOptions, DefaultIdentityResolver};

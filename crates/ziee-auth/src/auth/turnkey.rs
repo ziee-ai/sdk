@@ -24,7 +24,7 @@ use ziee_framework::permissions::IdentityResolver;
 
 use super::JwtService;
 use super::context::AuthContext;
-use super::http::{auth_admin_routes, auth_routes};
+use super::http::{auth_admin_routes, auth_routes, self_registration_routes};
 use crate::user::{Group, User, UserRepository};
 
 /// A ready-to-use [`IdentityResolver`] backed by a `PgPool` + an
@@ -219,7 +219,7 @@ where
 
     // (4) mount the routes bundle (same paths + order as ziee).
     let auth_router = aide::axum::ApiRouter::new()
-        .nest("/auth", auth_routes::<R>())
+        .nest("/auth", self_registration_routes().merge(auth_routes::<R>()))
         .merge(auth_admin_routes::<R>());
 
     // (1) install the extension layers + merge the routes.

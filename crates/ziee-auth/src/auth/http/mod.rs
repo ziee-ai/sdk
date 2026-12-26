@@ -14,4 +14,4 @@ pub mod jwt_extractor;
 pub mod routes;
 pub mod session_settings;
 
-pub use routes::{auth_admin_routes, auth_routes};
+pub use routes::{auth_admin_routes, auth_routes, self_registration_routes};

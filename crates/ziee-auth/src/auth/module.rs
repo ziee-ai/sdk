@@ -48,7 +48,7 @@ use super::context::{
     AuthContext, AuthSyncWiring, INSTALL_ACCOUNT_ID, NoopAuthEventSink, declared_auth_sync,
     resolve_auth_sync,
 };
-use super::http::{auth_admin_routes, auth_routes};
+use super::http::{auth_admin_routes, auth_routes, self_registration_routes};
 use super::jwt::JwtService;
 use super::turnkey::DefaultIdentityResolver;
 
@@ -176,7 +176,7 @@ impl AppModule for AuthModule {
         // Nested at `/auth` here → `/api/auth/*` once `build_api_router` nests
         // the combined router under `api_prefix`.
         let auth_router = ApiRouter::new()
-            .nest("/auth", auth_routes::<DefaultIdentityResolver>())
+            .nest("/auth", self_registration_routes().merge(auth_routes::<DefaultIdentityResolver>()))
             .merge(auth_admin_routes::<DefaultIdentityResolver>());
 
         // Merge the auth routes into the combined router, then install the
