@@ -222,6 +222,10 @@ interface SearchableSelectProps {
   current: string
   onCommit: (value: string) => void
   onBlur?: () => void
+  /** The list opened or closed (the owner keeps this form while it is open). */
+  onOpenChange: (open: boolean) => void
+  /** The focus left the trigger. */
+  onTriggerBlur: () => void
   placeholder?: string
   searchPlaceholder?: string
   emptyText?: string
@@ -250,7 +254,7 @@ interface SearchableSelectProps {
 const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectProps>(
   function SearchableSelect(
     {
-      options, current, onCommit, onBlur, placeholder, searchPlaceholder, emptyText, locked, loading,
+      options, current, onCommit, onBlur, onOpenChange, onTriggerBlur, placeholder, searchPlaceholder, emptyText, locked, loading,
       invalid, size, name, id, className, optionRender, display, testid, clear, aria,
     },
     ref,
@@ -296,6 +300,7 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
     const commit = (v: string): void => {
       onCommit(v)
       setOpen(false)
+      onOpenChange(false)
       setQuery('')
     }
     const step = (delta: 1 | -1): void => {
@@ -322,6 +327,7 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
         onOpenChange={(o: boolean) => {
           if (locked && o) return
           setOpen(o)
+          onOpenChange(o)
           if (!o) {
             setQuery('')
             onBlur?.()
@@ -350,6 +356,7 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
                 aria-labelledby={aria.labelledby}
                 aria-required={aria.required}
                 disabled={locked}
+                onBlur={onTriggerBlur}
                 data-testid={testid}
                 data-slot="select-trigger"
                 data-size={size}
@@ -494,6 +501,9 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
   const s = useSurface({ disabled, size })
   // Single source of truth (drives Radix via value={current} below), so clear + custom display +
   // selection never desync. '' = no selection (kept a string so Radix stays controlled).
+  // Before any early return: which form an open list was opened in, and whether it is open now.
+  const [heldForm, setHeldForm] = React.useState<'search' | 'plain' | null>(null)
+  const listOpen = React.useRef(false)
   const [current, setCurrent] = useControllableState<string>({
     value, defaultValue: defaultValue ?? '', onChange: (v) => { onValueChange?.(v); onChange?.(v) },
   })
@@ -567,8 +577,24 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
   // Which arm. `'auto'` counts the options the caller actually passed (a prepended out-of-set
   // value included — it is a row the user scrolls past like any other), so the decision is made
   // on what is on screen rather than on what a caller declared somewhere upstream.
-  const searchable =
-    showSearch === 'auto' ? flatOptions(options).length >= SELECT_SEARCH_THRESHOLD : showSearch === true
+  //
+  // A list that is OPEN keeps the form it was opened in: the two forms are different components, so
+  // changing between them while options arrive would take the open list away from the person using
+  // it. The form is chosen again once the list is closed AND the focus has left the trigger (a
+  // change on closing would drop the focus that has just come back to it).
+  const wanted: 'search' | 'plain' =
+    showSearch === true || (showSearch === 'auto' && flatOptions(options).length >= SELECT_SEARCH_THRESHOLD)
+      ? 'search'
+      : 'plain'
+  const form = heldForm ?? wanted
+  const holdForm = (open: boolean): void => {
+    listOpen.current = open
+    if (open) setHeldForm(form)
+  }
+  const releaseForm = (): void => {
+    if (!listOpen.current) setHeldForm(null)
+  }
+  const searchable = form === 'search'
   if (searchable) {
     return (
       <SearchableSelect
@@ -577,6 +603,8 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
         current={current}
         onCommit={handleChange}
         onBlur={onBlur}
+        onOpenChange={holdForm}
+        onTriggerBlur={releaseForm}
         placeholder={placeholder}
         searchPlaceholder={searchPlaceholder}
         emptyText={emptyText}
@@ -605,14 +633,20 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
   }
 
   return (
-    <SelectRoot value={current} onValueChange={(v) => handleChange(v ?? '')} disabled={locked} name={name}>
+    <SelectRoot
+      value={current}
+      onValueChange={(v) => handleChange(v ?? '')}
+      onOpenChange={(o) => holdForm(o)}
+      disabled={locked}
+      name={name}
+    >
       {/* relative wrapper so the clear button is a SIBLING of the trigger, never a <button>
           nested inside the trigger <button> (invalid HTML + keyboard-unreachable). */}
       <div className="relative">
         <SelectTrigger
           ref={ref}
           id={id}
-          onBlur={onBlur}
+          onBlur={() => { releaseForm(); onBlur?.() }}
           aria-invalid={invalid || undefined}
           aria-busy={loading || undefined}
           aria-describedby={ariaDescribedby}
