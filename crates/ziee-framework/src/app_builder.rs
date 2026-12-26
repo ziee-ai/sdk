@@ -155,6 +155,30 @@ pub fn apply_rate_limit_layer(
     config: &ServerConfig,
     default_when_absent: Option<(u64, u32)>,
 ) -> axum::Router {
+    apply_rate_limit_layer_by(
+        router,
+        config,
+        default_when_absent,
+        tower_governor::key_extractor::PeerIpKeyExtractor,
+    )
+}
+
+/// [`apply_rate_limit_layer`] with the app's own idea of "one client".
+///
+/// Behind a reverse proxy every request has the SAME socket peer, so the
+/// default key puts all users of a deployment into one bucket: one busy client
+/// answers 429 for everybody. An app that runs behind a proxy passes an
+/// extractor that reads the client's address from what its own proxy wrote.
+pub fn apply_rate_limit_layer_by<K>(
+    router: axum::Router,
+    config: &ServerConfig,
+    default_when_absent: Option<(u64, u32)>,
+    key: K,
+) -> axum::Router
+where
+    K: tower_governor::key_extractor::KeyExtractor + Send + Sync + 'static,
+    K::Key: Send + Sync + 'static,
+{
     let resolved = match config.server.rate_limit.as_ref() {
         Some(r) if !r.enabled => {
             tracing::warn!(
@@ -177,15 +201,31 @@ pub fn apply_rate_limit_layer(
 
     let governor_conf = Arc::new(
         tower_governor::governor::GovernorConfigBuilder::default()
-            .per_second(per_second)
+            // The builder's own `per_second(n)` means "one request every n seconds".
+            .period(refill_period(per_second))
             .burst_size(burst_size)
-            .key_extractor(tower_governor::key_extractor::PeerIpKeyExtractor)
+            .key_extractor(key)
             .finish()
             .expect("Failed to build governor config"),
     );
     router.layer(tower_governor::GovernorLayer {
         config: governor_conf,
     })
+}
+
+/// The time between two refills of a bucket that gives `per_second` requests each second (0 counts as 1).
+fn refill_period(per_second: u64) -> std::time::Duration {
+    std::time::Duration::from_nanos((1_000_000_000 / per_second.max(1)).max(1))
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    #[test]
+    fn fifty_per_second_is_a_refill_every_twenty_milliseconds() {
+        assert_eq!(super::refill_period(50), std::time::Duration::from_millis(20));
+        assert_eq!(super::refill_period(1), std::time::Duration::from_secs(1));
+        assert_eq!(super::refill_period(0), std::time::Duration::from_secs(1));
+    }
 }
 
 /// The custom request headers the FRAMEWORK itself reads. They are unioned into
