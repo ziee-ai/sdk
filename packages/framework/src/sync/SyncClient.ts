@@ -11,6 +11,7 @@ import {
   MAX_BACKOFF_MS,
   reconnectDelayMs,
 } from './backoff'
+import { noteLiveSignal, watchUserActs } from './reread'
 
 // Realtime-sync SSE client. A thin bridge: opens the per-user
 // `GET /api/sync/subscribe` stream and re-emits each `{entity, action,
@@ -29,6 +30,17 @@ const STABLE_AFTER_MS = 3_000
 // all-stores reload storm — which would itself overload the connection and
 // keep it flapping (a self-reinforcing loop).
 const RESYNC_MIN_INTERVAL_MS = 5_000
+// After a server restart every open page reconnects at about the same moment.
+// Each waits a random part of this before it reloads its stores.
+const RESYNC_SPREAD_MS = 3_000
+// Frames that arrive together are handed on together: the reads they cause then
+// start in one tick, and the in-flight coalescer makes one request of the same
+// read. One write often sends several frames, and a busy desk sends bursts.
+const FRAME_BATCH_MS = 250
+// A browser allows six connections to one address over HTTP/1.1, and every open
+// tab holds one for its stream. A tab nobody sees gives its own back after this
+// time and catches up when it is shown again.
+const HIDDEN_RELEASE_MS = 60_000
 
 /** A subscribe attempt refused for capacity — carries the status so
  *  `connectLoop` can pick the capacity backoff instead of the transient one. */
@@ -55,6 +67,42 @@ let backoffMs = INITIAL_BACKOFF_MS
 // after real downtime must catch missed events.
 let hasConnectedOnce = false
 let lastResyncAt = 0
+// The stream was given back because nobody saw the tab.
+let releasedWhileHidden = false
+// It is shown again and has not caught up yet.
+let shownAgain = false
+let hiddenTimer: ReturnType<typeof setTimeout> | undefined
+let waitingForSight: (() => void) | null = null
+let watchingSight = false
+let pendingFrames: SyncEvent[] = []
+let frameTimer: ReturnType<typeof setTimeout> | undefined
+
+const isHidden = (): boolean =>
+  typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+function onSightChange(): void {
+  globalThis.clearTimeout(hiddenTimer)
+  if (!isHidden()) {
+    waitingForSight?.()
+    waitingForSight = null
+    return
+  }
+  hiddenTimer = globalThis.setTimeout(() => {
+    if (!started || !activeAbort) return
+    releasedWhileHidden = true
+    backoffMs = INITIAL_BACKOFF_MS
+    setSyncConnectionId(null)
+    activeAbort.abort()
+  }, HIDDEN_RELEASE_MS)
+}
+
+/** Resolves at once in a visible tab, else when the tab is shown again. */
+function untilSeen(): Promise<void> {
+  if (!isHidden()) return Promise.resolve()
+  return new Promise(resolve => {
+    waitingForSight = resolve
+  })
+}
 
 /** Start the sync stream (idempotent). Call when a user is authenticated. */
 export function startSyncClient(): void {
@@ -63,6 +111,13 @@ export function startSyncClient(): void {
   backoffMs = INITIAL_BACKOFF_MS
   hasConnectedOnce = false
   lastResyncAt = 0
+  releasedWhileHidden = false
+  shownAgain = false
+  watchUserActs()
+  if (!watchingSight && typeof document !== 'undefined') {
+    watchingSight = true
+    document.addEventListener('visibilitychange', onSightChange)
+  }
   const myEpoch = ++epoch
   void connectLoop(myEpoch)
 }
@@ -74,6 +129,12 @@ export function stopSyncClient(): void {
   epoch++
   activeAbort?.abort()
   activeAbort = null
+  globalThis.clearTimeout(frameTimer)
+  frameTimer = undefined
+  pendingFrames = []
+  // A loop that waits for the tab to be shown ends itself on the new epoch.
+  waitingForSight?.()
+  waitingForSight = null
   setSyncConnectionId(null)
 }
 
@@ -90,6 +151,12 @@ async function connectLoop(myEpoch: number): Promise<void> {
       }
     }
     if (!started || myEpoch !== epoch) break
+    if (releasedWhileHidden) {
+      await untilSeen()
+      releasedWhileHidden = false
+      shownAgain = true
+      continue
+    }
     await delay(reconnectDelayMs(refusedStatus, backoffMs))
     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
   }
@@ -140,7 +207,7 @@ async function connectOnce(myEpoch: number): Promise<void> {
 
   // Resync to cover events missed while disconnected — skipped on the first
   // connect and debounced (see `maybeResync`).
-  maybeResync()
+  maybeResync(myEpoch)
 
   const reader = response.body.getReader()
   const decoder = new globalThis.TextDecoder()
@@ -183,7 +250,9 @@ async function connectOnce(myEpoch: number): Promise<void> {
 // Emit the `sync:reconnect` resync signal, but only for GENUINE reconnects:
 // never on the first connect (stores load on init), and never more often than
 // `RESYNC_MIN_INTERVAL_MS` so a flapping stream can't storm every store.
-function maybeResync(): void {
+function maybeResync(myEpoch: number): void {
+  const catchUpNow = shownAgain
+  shownAgain = false
   if (!hasConnectedOnce) {
     hasConnectedOnce = true
     return
@@ -191,10 +260,19 @@ function maybeResync(): void {
   const now = Date.now()
   if (now - lastResyncAt < RESYNC_MIN_INTERVAL_MS) return
   lastResyncAt = now
+  // Somebody looks at a tab that is shown again: it catches up at once.
+  const wait = catchUpNow ? 0 : Math.random() * RESYNC_SPREAD_MS
+  globalThis.setTimeout(() => {
+    if (started && myEpoch === epoch) resync()
+  }, wait)
+}
+
+function resync(): void {
   // We were disconnected, so arbitrary remote changes may have been missed —
   // same reasoning as a `sync` frame: the all-stores resync below must not be
   // able to join reads that were already in flight across the gap.
   bumpFetchEpoch()
+  noteLiveSignal()
   void useEventBusStore.getState().emit({ type: 'sync:reconnect', data: {} } as never)
 }
 
@@ -210,17 +288,29 @@ function handleFrame(event: string, data: unknown): void {
   if (event === 'sync') {
     const ev = data as SyncEvent | null
     if (!ev || !ev.entity || !ev.action || !ev.id) return
-    // A remote mutation landed. Invalidate joinability of every read already on
-    // the wire so the store's `sync:<entity>` refetch below performs a REAL
-    // round-trip instead of joining a request that started before the change —
-    // the notify-and-refetch contract must not be collapsed by the transport's
-    // in-flight coalescer.
-    bumpFetchEpoch()
+    pendingFrames.push(ev)
+    frameTimer ??= globalThis.setTimeout(handOnFrames, FRAME_BATCH_MS)
+  }
+}
+
+function handOnFrames(): void {
+  frameTimer = undefined
+  const frames = pendingFrames
+  pendingFrames = []
+  // Remote mutations landed. Invalidate joinability of every read already on
+  // the wire so the stores' `sync:<entity>` refetch below performs a REAL
+  // round-trip instead of joining a request that started before the change —
+  // the notify-and-refetch contract must not be collapsed by the transport's
+  // in-flight coalescer. Once for the batch: its own reads may join each other.
+  bumpFetchEpoch()
+  noteLiveSignal()
+  const { emit } = useEventBusStore.getState()
+  for (const ev of frames) {
     // Re-emit onto the existing EventBus as a per-entity event; whichever
     // store subscribed to this `sync:<entity>` reacts. Cast: the
     // template-literal key is a valid `keyof AppEvents` but TS can't narrow
     // it from the runtime entity string.
-    void useEventBusStore.getState().emit({
+    void emit({
       type: `sync:${ev.entity}`,
       data: { action: ev.action, id: ev.id },
     } as never)

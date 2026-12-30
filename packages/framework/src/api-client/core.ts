@@ -1,6 +1,7 @@
 import type { SSECallback } from './sse-types'
 import { createSSEHandler } from './sse-types'
 import { getSyncConnectionId } from '../sync/connection'
+import { isLiveReread } from '../sync/reread'
 import { netRequestEnd, netRequestStart } from '../net-idle'
 import { bumpFetchEpoch, coalesce, inflightKey } from './inflight'
 
@@ -327,6 +328,9 @@ const performCall = async <TResponse = unknown>(
       if (syncConnId) {
         headers['X-Sync-Connection-Id'] = syncConnId
       }
+    } else if (isLiveReread()) {
+      // The page reads again by itself after a realtime frame (`sync/reread.ts`).
+      headers['X-Live-Reread'] = '1'
     }
 
     let endpointPath = endpointUrl.replace(/^[A-Z]+\s+/, '').trim()

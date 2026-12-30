@@ -35,8 +35,11 @@ use ziee_identity::Principal;
 use super::audience::{Audience, PermRule};
 use super::SyncEntityKind;
 
-/// Global cap on concurrent sync SSE connections across all users.
-const GLOBAL_MAX_CONNECTIONS: usize = 512;
+/// Global cap on concurrent sync SSE connections across all users. Every open
+/// tab of every signed-in person holds one, so one server for many sites needs
+/// room for all of them; an idle connection costs its queue and one permission
+/// recheck a minute.
+const GLOBAL_MAX_CONNECTIONS: usize = 2048;
 /// Per-user cap (multiple tabs/devices). Bounds a single account from
 /// exhausting the global pool.
 const PER_USER_MAX_CONNECTIONS: usize = 12;
