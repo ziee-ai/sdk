@@ -12,6 +12,9 @@
 
 /** How long after a frame the reads it causes may still leave (lazy stores). */
 export const REREAD_WINDOW_MS = 3_000
+/** How long after the answer of a re-read the next one may leave (a list that
+ *  reads its open pages one after the other, however slow each answer is). */
+export const REREAD_FOLLOW_MS = 1_000
 /** An act this short before a frame may still have reads on the way. */
 export const ACT_QUIET_MS = 1_000
 
@@ -27,6 +30,12 @@ export function noteLiveSignal(now: number = Date.now()): void {
 export function noteUserAct(now: number = Date.now()): void {
   lastActAt = now
   rereadUntil = 0
+}
+
+/** A marked read that left at `sentAt` is answered: the read that follows from it
+ *  belongs to the same re-read, unless the person acted in between. */
+export function noteRereadAnswered(sentAt: number, now: number = Date.now()): void {
+  if (lastActAt < sentAt) rereadUntil = Math.max(rereadUntil, now + REREAD_FOLLOW_MS)
 }
 
 /** Whether a read that leaves now answers a realtime signal, not the person. */

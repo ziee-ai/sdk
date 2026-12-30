@@ -88,11 +88,12 @@ function onSightChange(): void {
     return
   }
   hiddenTimer = globalThis.setTimeout(() => {
-    if (!started || !activeAbort) return
+    if (!started) return
+    // Also without an open stream: the loop may be waiting to connect again.
     releasedWhileHidden = true
     backoffMs = INITIAL_BACKOFF_MS
     setSyncConnectionId(null)
-    activeAbort.abort()
+    activeAbort?.abort()
   }, HIDDEN_RELEASE_MS)
 }
 
@@ -118,6 +119,8 @@ export function startSyncClient(): void {
     watchingSight = true
     document.addEventListener('visibilitychange', onSightChange)
   }
+  // A tab opened in the background gets no visibilitychange of its own.
+  if (isHidden()) onSightChange()
   const myEpoch = ++epoch
   void connectLoop(myEpoch)
 }
@@ -135,11 +138,18 @@ export function stopSyncClient(): void {
   // A loop that waits for the tab to be shown ends itself on the new epoch.
   waitingForSight?.()
   waitingForSight = null
+  globalThis.clearTimeout(hiddenTimer)
   setSyncConnectionId(null)
 }
 
 async function connectLoop(myEpoch: number): Promise<void> {
   while (started && myEpoch === epoch) {
+    if (releasedWhileHidden) {
+      await untilSeen()
+      releasedWhileHidden = false
+      shownAgain = true
+      continue
+    }
     let refusedStatus: number | null = null
     try {
       await connectOnce(myEpoch)
@@ -151,12 +161,7 @@ async function connectLoop(myEpoch: number): Promise<void> {
       }
     }
     if (!started || myEpoch !== epoch) break
-    if (releasedWhileHidden) {
-      await untilSeen()
-      releasedWhileHidden = false
-      shownAgain = true
-      continue
-    }
+    if (releasedWhileHidden) continue
     await delay(reconnectDelayMs(refusedStatus, backoffMs))
     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
   }
@@ -174,7 +179,8 @@ async function connectOnce(myEpoch: number): Promise<void> {
   const baseUrl = await getBaseUrl()
   // `getBaseUrl` awaits (a dynamic-port lookup on desktop/Tauri) — if a
   // user-switch superseded this loop meanwhile, bail before opening a stream.
-  if (!started || myEpoch !== epoch) return
+  // A tab given back meanwhile opens none either.
+  if (!started || myEpoch !== epoch || releasedWhileHidden) return
 
   const abort = new AbortController()
   activeAbort = abort
@@ -248,14 +254,15 @@ async function connectOnce(myEpoch: number): Promise<void> {
 }
 
 // Emit the `sync:reconnect` resync signal, but only for GENUINE reconnects:
-// never on the first connect (stores load on init), and never more often than
+// never on the first connect (stores load on init) of a tab in sight, and never more often than
 // `RESYNC_MIN_INTERVAL_MS` so a flapping stream can't storm every store.
 function maybeResync(myEpoch: number): void {
   const catchUpNow = shownAgain
   shownAgain = false
   if (!hasConnectedOnce) {
     hasConnectedOnce = true
-    return
+    // Shown only now: the stores loaded when the tab was opened, maybe long ago.
+    if (!catchUpNow) return
   }
   const now = Date.now()
   if (now - lastResyncAt < RESYNC_MIN_INTERVAL_MS) return

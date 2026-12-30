@@ -1,7 +1,7 @@
 import type { SSECallback } from './sse-types'
 import { createSSEHandler } from './sse-types'
 import { getSyncConnectionId } from '../sync/connection'
-import { isLiveReread } from '../sync/reread'
+import { isLiveReread, noteRereadAnswered } from '../sync/reread'
 import { netRequestEnd, netRequestStart } from '../net-idle'
 import { bumpFetchEpoch, coalesce, inflightKey } from './inflight'
 
@@ -323,6 +323,7 @@ const performCall = async <TResponse = unknown>(
     // Stamp the originating realtime-sync connection id on mutating
     // requests so the server skips echoing the resulting change back to
     // this tab (self-echo suppression). Harmless when absent / on GETs.
+    let rereadSentAt: number | undefined
     if (method !== 'GET') {
       const syncConnId = getSyncConnectionId()
       if (syncConnId) {
@@ -331,6 +332,7 @@ const performCall = async <TResponse = unknown>(
     } else if (isLiveReread()) {
       // The page reads again by itself after a realtime frame (`sync/reread.ts`).
       headers['X-Live-Reread'] = '1'
+      rereadSentAt = Date.now()
     }
 
     let endpointPath = endpointUrl.replace(/^[A-Z]+\s+/, '').trim()
@@ -590,6 +592,8 @@ const performCall = async <TResponse = unknown>(
           await new Promise(r => setTimeout(r, 200 * 2 ** attempt))
         }
       }
+
+      if (rereadSentAt !== undefined) noteRereadAnswered(rereadSentAt)
 
       // Silent-refresh on 401: the access token expired mid-session
       // (e.g. laptop woke from sleep past exp). Ask the auth store to
