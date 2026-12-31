@@ -45,3 +45,20 @@ it('speaks Vietnamese on a Vietnamese page and English elsewhere', () => {
 it('an own label of the app wins', () => {
   expect(buttons('vi', <ErrorState data-testid="e" resource="x" onRetry={retry} retryLabel="Tải lại" />)).toEqual(['Tải lại'])
 })
+
+function text(lang: string, node: ReactNode): string {
+  document.documentElement.lang = lang
+  act(() => root.render(node))
+  return host.textContent ?? ''
+}
+
+it('the title of a failed load is one sentence in the page\'s language', () => {
+  const failed = (key: string, resource: string) => <ErrorState key={key} data-testid="e" resource={resource} />
+  expect(text('vi', failed('1', 'Danh sách cơ sở'))).toBe('Không tải được danh sách cơ sở')
+  expect(text('en-US', failed('2', 'Collection contract'))).toBe("Couldn't load collection contract")
+  expect(text('en-US', failed('3', 'X-ray licences'))).toBe("Couldn't load X-ray licences")
+})
+
+it('a sentence of the app stands alone', () => {
+  expect(text('vi', <ErrorState data-testid="e" title="Không đủ quyền" />)).toBe('Không đủ quyền')
+})

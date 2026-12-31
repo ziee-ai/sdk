@@ -616,16 +616,15 @@ _No always-required props._
 
 </details>
 
-## ErrorState
+## ErrorState _(discriminated union — see source for variant-specific props)_
 
 **Required:**
 
 | prop | type | notes |
 |---|---|---|
 | `data-testid` | `string` | Test selector — REQUIRED, forwarded onto the alert root (i18n-safe). |
-| `resource` | `string` | Names the resource that failed to load; the title renders "Couldn't load {resource}". REQUIRED — the error must always name the resource,… |
 
-<details><summary>Optional props (6)</summary>
+<details><summary>Optional props (8)</summary>
 
 | prop | type | notes |
 |---|---|---|
@@ -633,7 +632,9 @@ _No always-required props._
 | `description` | `ReactNode` | Optional HUMAN one-liner shown under the title. NEVER raw error text, transport state ("SSE disconnected; reconnecting…"), or a placehold… |
 | `details` | `ReactNode` | Technical detail (raw error string, transport state) revealed only behind a "Details" disclosure — never rendered inline as the description. |
 | `onRetry` | `(() => void) | undefined` | Re-invokes the section's fetch. Renders the "Try again" button. Omit only when no re-fetch is meaningful. |
+| `resource` | `string | undefined` | Names the resource that failed to load; the title renders "Couldn't load {resource}" in the page's language. |
 | `retryLabel` | `string | undefined` | Retry button label. Default "Try again". |
+| `title` | `string | undefined` | The whole title, for an app that has its own sentence (a refusal, a text by error code). |
 | `variant` | `"inline" | "page" | undefined` | `inline` (fills a card section — default) or `page` (centered in an otherwise-empty route, e.g. a single-source page). |
 
 </details>

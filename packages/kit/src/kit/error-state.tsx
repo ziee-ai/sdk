@@ -4,13 +4,20 @@ import { Alert } from './alert'
 import { Button } from './button'
 import { cn } from '../lib/utils'
 
-export interface ErrorStateProps {
-  /**
-   * Names the resource that failed to load; the title renders
-   * "Couldn't load {resource}". REQUIRED — the error must always name the
-   * resource, never a bare generic string.
-   */
-  resource: string
+/** The error must always name what failed, never a bare generic string: by the resource's name, or in a sentence of the app. */
+type ErrorStateHeading =
+  | {
+      /** Names the resource that failed to load; the title renders "Couldn't load {resource}" in the page's language. */
+      resource: string
+      title?: undefined
+    }
+  | {
+      /** The whole title, for an app that has its own sentence (a refusal, a text by error code). */
+      title: string
+      resource?: undefined
+    }
+
+interface ErrorStateBaseProps {
   /**
    * Optional HUMAN one-liner shown under the title. NEVER raw error text,
    * transport state ("SSE disconnected; reconnecting…"), or a placeholder —
@@ -39,6 +46,13 @@ export interface ErrorStateProps {
   'data-testid': string
 }
 
+export type ErrorStateProps = ErrorStateBaseProps & ErrorStateHeading
+
+/** "Couldn't load Collection contract" reads as two texts; a name in capitals (X-ray, MISA) stays as it is. */
+function insideSentence(name: string): string {
+  return /^\p{Lu}(\p{Ll}|\s)/u.test(name) ? name[0].toLowerCase() + name.slice(1) : name
+}
+
 /**
  * The single shared error-state treatment for a failed data load. Replaces
  * every ad-hoc treatment (silent render, toast-only, stuck spinner, leaked dev
@@ -54,6 +68,7 @@ export interface ErrorStateProps {
  */
 export function ErrorState({
   resource,
+  title,
   description,
   details,
   onRetry,
@@ -69,7 +84,7 @@ export function ErrorState({
     <Alert
       tone="error"
       data-testid={testid}
-      title={`Couldn't load ${resource}`}
+      title={title ?? `${pageWord("Couldn't load")} ${insideSentence(resource ?? '')}`}
       description={description}
       className={cn('w-full', variant === 'inline' ? className : undefined)}
     >
@@ -91,7 +106,7 @@ export function ErrorState({
               aria-expanded={showDetails}
               data-testid={`${testid}-details-toggle`}
             >
-              {showDetails ? 'Hide details' : 'Details'}
+              {showDetails ? pageWord('Hide details') : pageWord('Details')}
             </Button>
           )}
         </div>
