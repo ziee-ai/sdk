@@ -141,6 +141,8 @@ export const DatePicker = React.forwardRef<HTMLButtonElement, DatePickerProps>(f
           mode="single"
           autoFocus
           selected={selected}
+          // Opens on the month of the chosen day; without this it opened on the current month, whatever was chosen.
+          defaultMonth={selected}
           onSelect={choose}
           disabled={calendarDisabled.length ? calendarDisabled : undefined}
         />

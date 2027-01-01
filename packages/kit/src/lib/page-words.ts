@@ -25,3 +25,20 @@ const VI = {
 export function pageWord(word: keyof typeof VI): string {
   return typeof document !== 'undefined' && document.documentElement.lang.startsWith('vi') ? VI[word] : word
 }
+
+/**
+ * What a full text box says. `dropped` is how many characters of the last paste were not taken; 0 when the box only
+ * reached its limit. A whole sentence per language, because the number stands in the middle of it.
+ */
+export function limitSentence(max: number, dropped: number): string {
+  const vi = typeof document !== 'undefined' && document.documentElement.lang.startsWith('vi')
+  const n = (value: number) => value.toLocaleString(vi ? 'vi-VN' : 'en-US')
+  if (vi) {
+    return dropped > 0
+      ? `Đã đủ ${n(max)} ký tự. ${n(dropped)} ký tự cuối của đoạn vừa dán không được nhận.`
+      : `Đã đủ ${n(max)} ký tự, không nhận thêm.`
+  }
+  return dropped > 0
+    ? `The limit of ${n(max)} characters is reached. The last ${n(dropped)} of the pasted text were not taken.`
+    : `The limit of ${n(max)} characters is reached.`
+}

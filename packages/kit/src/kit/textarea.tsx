@@ -4,6 +4,7 @@ import { Textarea as Base } from '../shadcn/textarea'
 import { Skeleton } from '../shadcn/skeleton'
 import { useSurface } from './surface'
 import { type KitStyleProps } from './style-guard'
+import { LimitNotice, useLimitNotice } from '../internal/limit-notice'
 import { cn } from '../lib/utils'
 
 export type TextareaProps = Omit<React.ComponentProps<'textarea'>, 'style'> & {
@@ -18,6 +19,14 @@ export type TextareaProps = Omit<React.ComponentProps<'textarea'>, 'style'> & {
 export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
   ({ loading, invalid, disabled, readOnly, autoSize, style, allowStyle: _a, className, rows = 4, ...props }, ref) => {
     const s = useSurface({ disabled, readOnly })
+    const limit = useLimitNotice<HTMLTextAreaElement>({
+      maxLength: props.maxLength,
+      value: 'value' in props ? (props.value ?? '') : undefined,
+      defaultValue: props.defaultValue,
+      whenFull: true,
+      onChange: props.onChange,
+      onPaste: props.onPaste,
+    })
     if (s.loading) {
       return <Skeleton className={cn('w-full rounded-md', className)} style={{ height: `${rows * 1.5 + 1}rem` }} />
     }
@@ -46,10 +55,20 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
         // may be null before data loads → coerce to ''. Uncontrolled use (no `value`
         // prop, only defaultValue) is left untouched.
         {...('value' in props ? { value: props.value ?? '' } : {})}
+        {...(props.maxLength === undefined ? {} : { onChange: limit.onChange, onPaste: limit.onPaste })}
       />
     )
+    // Decided by the call site (it set a limit), never by the text: the box keeps its place in the tree while typing.
+    const notice = props.maxLength === undefined ? null : <LimitNotice message={limit.message} />
     // own `loading` → in-place spinner (region loading uses the skeleton above).
-    if (!loading) return field
+    if (!loading) {
+      return notice === null ? field : (
+        <>
+          {field}
+          {notice}
+        </>
+      )
+    }
     return (
       <div className="relative w-full">
         {field}

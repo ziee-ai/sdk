@@ -6,6 +6,7 @@ import { Skeleton } from '../shadcn/skeleton'
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '../shadcn/tooltip'
 import { useSurface } from './surface'
 import { type KitStyleProps } from './style-guard'
+import { LimitNotice, useLimitNotice } from '../internal/limit-notice'
 import { cn } from '../lib/utils'
 
 // Native <input> + kit additions (prefix/suffix adornments, invalid, density).
@@ -26,6 +27,14 @@ export type InputProps = Omit<React.ComponentProps<'input'>, 'size' | 'prefix' |
 export const Input = React.forwardRef<HTMLInputElement, InputProps>((allProps, ref) => {
   const { size: ownSize, loading, prefix, suffix, invalid, disabled, readOnly, allowClear, style, allowStyle, className, ...props } = allProps
   const s = useSurface({ disabled, readOnly, size: ownSize })
+  const limit = useLimitNotice<HTMLInputElement>({
+    maxLength: props.maxLength,
+    value: 'value' in props ? (props.value ?? '') : undefined,
+    defaultValue: props.defaultValue,
+    whenFull: false,
+    onChange: props.onChange,
+    onPaste: props.onPaste,
+  })
 
   if (s.loading) {
     return <Skeleton className={cn('h-9 w-full rounded-md', className)} />
@@ -85,10 +94,18 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>((allProps, r
       // flips uncontrolled↔controlled). Form bindings pass a `value` that may be null
       // before data loads → coerce to ''. Uncontrolled use (no `value`) is untouched.
       {...('value' in props ? { value: props.value ?? '' } : {})}
+      {...(props.maxLength === undefined ? {} : { onChange: limit.onChange, onPaste: limit.onPaste })}
     />
   )
-  if (!adorned) return field
-  return (
+  // Decided by the call site (it set a limit), never by the text: the box keeps its place in the tree while typing.
+  const withNotice = (box: React.ReactElement) => props.maxLength === undefined ? box : (
+    <>
+      {box}
+      <LimitNotice message={limit.message} />
+    </>
+  )
+  if (!adorned) return withNotice(field)
+  return withNotice(
     <div className={cn('relative w-full', className)}>
       {prefix && (
         <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground [&_svg]:size-4">
@@ -102,7 +119,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>((allProps, r
           {rightAdornment}
         </span>
       )}
-    </div>
+    </div>,
   )
 })
 Input.displayName = 'Input'
