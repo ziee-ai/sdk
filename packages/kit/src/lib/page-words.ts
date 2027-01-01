@@ -28,11 +28,17 @@ export function pageWord(word: keyof typeof VI): string {
 
 /**
  * What a full text box says. `dropped` is how many characters of the last paste were not taken; 0 when the box only
- * reached its limit. A whole sentence per language, because the number stands in the middle of it.
+ * reached its limit; `length` is more than `max` for a stored text that was written before there was a limit. A whole
+ * sentence per language, because the number stands in the middle of it.
  */
-export function limitSentence(max: number, dropped: number): string {
+export function limitSentence(max: number, dropped: number, length = max): string {
   const vi = typeof document !== 'undefined' && document.documentElement.lang.startsWith('vi')
   const n = (value: number) => value.toLocaleString(vi ? 'vi-VN' : 'en-US')
+  if (length > max) {
+    return vi
+      ? `Nội dung dài ${n(length)} ký tự, quá giới hạn ${n(max)}. Cần rút ngắn trước khi viết hoặc dán thêm.`
+      : `The text has ${n(length)} characters, more than the limit of ${n(max)}. Shorten it before you add to it.`
+  }
   if (vi) {
     return dropped > 0
       ? `Đã đủ ${n(max)} ký tự. ${n(dropped)} ký tự cuối của đoạn vừa dán không được nhận.`

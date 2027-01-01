@@ -26,6 +26,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
       whenFull: true,
       onChange: props.onChange,
       onPaste: props.onPaste,
+      onDrop: props.onDrop,
     })
     if (s.loading) {
       return <Skeleton className={cn('w-full rounded-md', className)} style={{ height: `${rows * 1.5 + 1}rem` }} />
@@ -55,7 +56,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
         // may be null before data loads → coerce to ''. Uncontrolled use (no `value`
         // prop, only defaultValue) is left untouched.
         {...('value' in props ? { value: props.value ?? '' } : {})}
-        {...(props.maxLength === undefined ? {} : { onChange: limit.onChange, onPaste: limit.onPaste })}
+        {...limit.handlers}
       />
     )
     // Decided by the call site (it set a limit), never by the text: the box keeps its place in the tree while typing.

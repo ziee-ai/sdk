@@ -104,3 +104,46 @@ it('the box is the same element before and after the line appears, and a box wit
   rerender(<Textarea data-testid="box" />)
   expect(notice(container)).toBeNull()
 })
+
+it('text dropped with the mouse counts like a paste', () => {
+  const { container } = render(<Box kind={Input} max={5} start="abc" />)
+  fireEvent.drop(box(), { dataTransfer: { getData: () => 'defg' } })
+  type('abcde')
+  expect(notice(container)?.textContent).toContain('last 2 of the pasted text')
+})
+
+it('text moved inside the box is not counted as lost when the box is full later', () => {
+  const { container } = render(<Box kind={Input} max={5} start="abcd" />)
+  fireEvent.drop(box(), { dataTransfer: { getData: () => 'ab' } })
+  type('cdab')
+  type('cdabe')
+  expect(notice(container)?.textContent).toBe('')
+})
+
+it.each([['Textarea', Textarea], ['Input', Input]] as const)('%s shows a stored text over the limit whole and says it is too long', (_, kind) => {
+  document.documentElement.lang = 'vi'
+  const { container } = render(<Box kind={kind} max={2000} start={'a'.repeat(2500)} />)
+  expect(box().value.length).toBe(2500)
+  expect(notice(container)?.textContent).toBe('Nội dung dài 2.500 ký tự, quá giới hạn 2.000. Cần rút ngắn trước khi viết hoặc dán thêm.')
+  type('a'.repeat(1999))
+  expect(notice(container)?.textContent).toBe('')
+})
+
+it('an accent that is still being typed at the limit is not called a text that is too long', () => {
+  const { container } = render(<Box kind={Textarea} max={3} start="ab" />)
+  fireEvent.input(box(), { target: { value: 'abaa' }, isComposing: true })
+  expect(notice(container)?.textContent).toBe('The limit of 3 characters is reached.')
+  type('abâ')
+  expect(box().value).toBe('abâ')
+  expect(notice(container)?.textContent).toBe('The limit of 3 characters is reached.')
+})
+
+it('a masked box says it too, by number only', () => {
+  const Secret = () => {
+    const [text, setText] = React.useState('')
+    return <Input type="password" data-testid="box" maxLength={8} value={text} onChange={e => setText(e.target.value)} />
+  }
+  const { container } = render(<Secret />)
+  paste('geheim-1234')
+  expect(notice(container)?.textContent).toBe('The limit of 8 characters is reached. The last 3 of the pasted text were not taken.')
+})
