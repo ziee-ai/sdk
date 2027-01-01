@@ -60,7 +60,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
       />
     )
     // Decided by the call site (it set a limit), never by the text: the box keeps its place in the tree while typing.
-    const notice = props.maxLength === undefined ? null : <LimitNotice message={limit.message} />
+    const notice = props.maxLength === undefined ? null : <LimitNotice message={limit.message} lost={limit.lost} />
     // own `loading` → in-place spinner (region loading uses the skeleton above).
     if (!loading) {
       return notice === null ? field : (

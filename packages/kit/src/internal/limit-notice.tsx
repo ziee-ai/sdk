@@ -66,13 +66,25 @@ export function useLimitNotice<T extends Box>({ maxLength, value, defaultValue, 
 
   const over = full && length > maxLength && !composing
   const message = full && (whenFull || over || dropped > 0) ? limitSentence(maxLength, dropped, over ? length : maxLength) : null
-  return { message, handlers: maxLength === undefined ? {} : { onPaste: handlePaste, onDrop: handleDrop, onChange: handleChange } }
+  return { message, lost: dropped > 0, handlers: maxLength === undefined ? {} : { onPaste: handlePaste, onDrop: handleDrop, onChange: handleChange } }
 }
 
-/** Always mounted, so a screen reader that watches it hears the sentence arrive; takes no room while it is empty. */
-export function LimitNotice({ message }: { message: string | null }) {
+/**
+ * Always mounted, so a screen reader that watches it hears the sentence arrive; takes no room while it is empty.
+ * After a cut paste (`lost`) the page moves until the line is seen: the box has just grown by the whole paste, the browser
+ * scrolls only as far as the cursor, and the line stands under it.
+ */
+export function LimitNotice({ message, lost }: { message: string | null; lost: boolean }) {
+  const line = React.useRef<HTMLSpanElement>(null)
+  React.useEffect(() => {
+    if (message === null || !lost) return
+    // After the browser's own move to the cursor, which comes with the next frame.
+    const frame = requestAnimationFrame(() => line.current?.scrollIntoView?.({ block: 'nearest' }))
+    return () => cancelAnimationFrame(frame)
+  }, [message, lost])
   return (
     <span
+      ref={line}
       data-slot="limit-notice"
       aria-live="polite"
       className={cn(message === null ? 'sr-only' : 'block text-xs text-muted-foreground')}

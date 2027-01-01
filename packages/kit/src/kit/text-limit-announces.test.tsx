@@ -4,7 +4,7 @@
 // history copied into such a box looked complete when it was saved. Rule: internal/clamp-notice.tsx, case 3 (DISCARD).
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import * as React from 'react'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Input } from './input'
 import { Textarea } from './textarea'
 
@@ -146,4 +146,18 @@ it('a masked box says it too, by number only', () => {
   const { container } = render(<Secret />)
   paste('geheim-1234')
   expect(notice(container)?.textContent).toBe('The limit of 8 characters is reached. The last 3 of the pasted text were not taken.')
+})
+
+it('the page moves to the line after a cut paste, and not while somebody types', async () => {
+  const moved: (string | null)[] = []
+  Element.prototype.scrollIntoView = function (this: Element) { moved.push(this.getAttribute('data-slot')) }
+  const frame = () => act(() => new Promise<void>(done => requestAnimationFrame(() => done())))
+  render(<Box kind={Textarea} max={5} />)
+  type('abcde')
+  await frame()
+  expect(moved).toEqual([])
+  type('abc')
+  paste('defg')
+  await frame()
+  expect(moved).toEqual(['limit-notice'])
 })

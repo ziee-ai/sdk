@@ -102,7 +102,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>((allProps, r
   const withNotice = (box: React.ReactElement) => props.maxLength === undefined ? box : (
     <>
       {box}
-      <LimitNotice message={limit.message} />
+      <LimitNotice message={limit.message} lost={limit.lost} />
     </>
   )
   if (!adorned) return withNotice(field)
