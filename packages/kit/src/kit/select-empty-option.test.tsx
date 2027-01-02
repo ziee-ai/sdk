@@ -80,3 +80,19 @@ describe('Select — no option at all', () => {
     expect(open([{ value: 'a', label: 'A' }])).toBe('A')
   })
 })
+
+describe('Select — the clear button', () => {
+  // jsdom lays nothing out, so the size is read from the class: 24px is the smallest target a finger can hit (WCAG 2.5.8).
+  for (const [arm, n] of [['plain', 2], ['searchable', 6]] as const) {
+    it(`${arm}: is 24px square and empties the choice`, () => {
+      const changed: string[] = []
+      render(
+        <Select data-testid="pick" aria-label="s" value="v0" onValueChange={v => changed.push(v)} allowClear clearLabel="All" options={options(n)} />,
+      )
+      const clear = document.querySelector('[data-testid="pick-clear"]')!
+      expect(clear.className.split(' ')).toContain('size-6')
+      fireEvent.click(clear)
+      expect(changed).toEqual([''])
+    })
+  }
+})

@@ -373,7 +373,7 @@ const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSelectPro
               onClick={() => onCommit('')}
               // pointer-down stop so clearing via mouse doesn't also open the popup.
               onPointerDown={(e) => { e.preventDefault(); e.stopPropagation() }}
-              className="absolute end-7 top-1/2 inline-flex -translate-y-1/2 items-center justify-center rounded-sm opacity-60 hover:opacity-100 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+              className="absolute end-6 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm opacity-60 hover:opacity-100 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
             >
               <X className="size-3.5" aria-hidden />
             </button>
@@ -662,7 +662,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
             onClick={clear}
             // pointer-down stop so clearing via mouse doesn't also open the Radix dropdown.
             onPointerDown={(e) => { e.preventDefault(); e.stopPropagation() }}
-            className="absolute right-7 top-1/2 inline-flex -translate-y-1/2 items-center justify-center rounded-sm opacity-60 hover:opacity-100 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="absolute right-6 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm opacity-60 hover:opacity-100 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
           >
             <X className="size-3.5" aria-hidden />
           </button>
